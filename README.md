@@ -81,6 +81,7 @@ npm test
 
 - Host: `dsh >= 0.2.0-rc.1`. Host-only plugin — no browser UI, no client bundle.
 - Reads `~/.dsh/skills-INDEX.json`; falls back to `~/.dsh/skills-INDEX.md`.
+- `@deepseek-ai/dsh-tools` is imported at runtime but deliberately **not** declared as a dependency: declaring it would let pnpm hoist a second copy into the profile, and a stale copy shadowing the host's own is the classic way a DSH plugin breaks an entire profile. The host provides it.
 
 ## License
 
