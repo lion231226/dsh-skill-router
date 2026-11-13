@@ -1,0 +1,45 @@
+{
+  "name": "dsh-skill-router",
+  "version": "0.2.0",
+  "description": "Search, load, archive and promote DSH skills without paying their context cost.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib/*.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/wiring.test.mjs && node test/tools.test.mjs && node test/search.test.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "skills",
+    "context",
+    "router",
+    "retrieval"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lion231226/dsh-skill-router.git"
+  },
+  "homepage": "https://github.com/lion231226/dsh-skill-router",
+  "engines": {
+    "dsh": ">=0.2.0-rc.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

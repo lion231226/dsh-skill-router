@@ -1,0 +1,10 @@
+{
+  "meta": {
+    "title": "Skill router",
+    "description": "Searches the long-tail skill index and loads an archived skill's body, so skills kept out of the model catalog stay discoverable."
+  },
+  "tool": {
+    "search_skills": "Search archived skills by keyword",
+    "load_skill": "Load one skill's body by name"
+  }
+}
