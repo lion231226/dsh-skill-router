@@ -4,7 +4,7 @@
 
 ## [0.5.0] — 2026-12-14
 
-基线：0.4.0 的「静态守卫 + 自动路由」升级为运行时护栏、远程来源、反馈闭环、自包含 CI 与真实设置页。验证：`npm test` **238 条断言 / 16 个文件**全部通过；`npm run eval` 真实 517 索引 129 条评测 PASS；净临时 HOME + `DSH_SKILL_ROUTER_FIXTURE=1` 下 `npm test` / `npm run eval` 全过。详见 `docs/superpowers/specs/2026-12-14-router-0.5-pdca-report.md` 与同目录 `router-0.5-review.md`。
+基线：0.4.0 的「静态守卫 + 自动路由」升级为运行时护栏、远程来源、反馈闭环、自包含 CI 与真实设置页。验证：`npm test` **244 条断言 / 17 个文件**全部通过；`npm run eval` 真实 517 索引 129 条评测 PASS；净临时 HOME + `DSH_SKILL_ROUTER_FIXTURE=1` 下 `npm test` / `npm run eval` 全过。详见 `docs/superpowers/specs/2026-12-14-router-0.5-pdca-report.md` 与同目录 `router-0.5-review.md`。
 
 ### Added
 

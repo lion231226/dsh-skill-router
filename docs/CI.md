@@ -158,3 +158,8 @@ HOME="$PWD/test/fixtures/home" USERPROFILE="$PWD/test/fixtures/home" \
 - 夹具重建依赖 `EVAL_DATASET.clear[].expect` 保持 `{ query, expect: string[] }` 形态；若评测集引入全新的分组结构或需要检索某类真实技能正文，需同步扩展 `tools/make-fixture.mjs`。
 - `test/sources.test.mjs` 对本机真实 `upstreams.json` 的只读校验在文件不存在时会明确 SKIP（本来就如此）；净环境下不覆盖该真实归因分支。
 - 性能阈值（热路由/热加载 <50ms、pre-step median <50ms）在共享 CI runner 上理论上受机器抖动影响；合成索引仅 360 条、热路径实测约 1–3ms，余量较大，但极慢 runner 仍可能抖动。
+
+## 7. 0.5.0 独立评审复审修复
+
+- **M1 干净检出**：`index.js` 现在先动态导入宿主 `@deepseek-ai/dsh-tools`；只有在模块确实不存在时才退回 `lib/define-tool-shim.js`（最小 `defineTool` 归一化，仅用于无宿主包的测试/CLI）。DSH 运行时始终优先真宿主包，不把它写进 `dependencies`，避免 profile 顶层遮蔽宿主服务。`test/router05-regressions.test.mjs` 用无 `node_modules` 的临时副本子进程验证；Lead 还在无 `node_modules` 的整仓干净副本中跑完 `npm test`（244/244）。`npm install` 仍无需安装宿主包。
+- **R1 行尾**：`.gitattributes` 固定 `test/fixtures/home/** -text`，避免 Windows `core.autocrlf=true` 在 checkout/`git archive` 时改写可提交夹具导致漂移误报；CI 的 windows-latest 与 Linux 都能保持夹具字节一致。

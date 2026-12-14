@@ -106,6 +106,8 @@ try {
       '排查一下为什么技能路由不生效',
       '测试 dsh-skill-router 的 runtime-guard 边界条件',
       '看看 dsh-skill-router 的 applySourceSync 有没有 TOCTOU',
+      '检查 dsh-skill-router 的 load_skill 有没有 bug',
+      '检查这个插件的 runtime-guard 逻辑有没有错误',
     ]) {
       assert.equal(isRouterMetaTask(task), false, task)
       assert.ok(cleanTaskText(task).length > 0, `cleanTaskText(${task}) 不应为空`)
