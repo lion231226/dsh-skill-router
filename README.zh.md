@@ -2,7 +2,7 @@
 
 [English](README.md) | **中文**
 
-DeepSeek Harness 技能路由器：把长尾技能移出模型目录，但**不让它们变成找不到的坟场**。
+DeepSeek Harness 技能路由器：把长尾技能移出模型目录，但**不让它们变成找不到的坟场**；从 **0.3.0** 起，还会在每条新任务到达时**自动检索并注入候选路由卡**，不再等模型自己想起「还有一个索引可以查」。
 
 ## 它解决什么问题
 
@@ -20,21 +20,45 @@ DSH 会把每个「模型可调用」的技能以 `name + description` 一行注
 1. **模型彻底看不见它**——它不知道自己不知道什么，于是拿通用能力硬做；
 2. **内置 `skill` 工具也加载不了它**——该工具要求 `modelInvocable`，会报 `not available for model invocation`。
 
-本插件正好补这两个洞。
+本插件正好补这两个洞，并且在 0.3.0 里把「补洞」从被动改成主动。
 
 ## 七个工具
 
 | 工具 | 行为 |
 |---|---|
-| `search_skills(query, limit?)` | 检索已归档技能的索引，结果带上游来源（`owner/repo#ref @sha`）；内置中英别名表（`幻灯片`→`html-ppt`） |
-| `load_skill(name, max_chars?)` | 按名字读任意技能正文，**不受 invocation 策略限制** |
-| `rebuild_skill_index(include_catalog?)` | 扫本地技能根重建索引并归因来源，不依赖外部脚本 |
-| `archive_skills(names, reason?)` | 加一行 flag 移出目录，写账本；幂等 |
-| `restore_skills(names)` | 放回目录，**文件若被改过则拒绝**（不吞你的编辑） |
-| `promote_skill(name, project_root?)` | 复制到 `<项目>/.dsh/skills/<name>`，只在该项目进目录；已存在拒绝，>2000 文件 / >50MB 拒绝 |
-| `demote_skill(name, project_root?)` | 只删账本记录过的那份副本 |
+| `search_skills(query, limit?)` | 检索已归档技能索引，结果带上游来源（`owner/repo#ref @sha`）。中英双语概念扩展 + BM25F 字段加权（名称/描述/正文标题/正文摘录）；`代码太绕想重构`、`grill me on my plan` 这类说法也能落到工程技能上，`幻灯片` 仍能找到 `html-ppt`。 |
+| `load_skill(name, max_chars?)` | 按名字读任意技能正文，**不受 invocation 策略限制**；返回来源与资源目录，并提示：若正文要求用内置 `skill` 工具加载其它已归档技能而失败，应改用 `load_skill`。 |
+| `rebuild_skill_index(include_catalog?)` | 扫本地技能根重建索引，把正文标题与纯文本摘录一并写入，并归因来源，不依赖外部脚本。 |
+| `archive_skills(names, reason?)` | 加一行 flag 移出目录，写账本；幂等。 |
+| `restore_skills(names)` | 放回目录，**文件若被改过则拒绝**（不吞你的编辑）。 |
+| `promote_skill(name, project_root?)` | 复制到 `<项目>/.dsh/skills/<name>`，只在该项目进目录；已存在拒绝，>2000 文件 / >50MB 拒绝。 |
+| `demote_skill(name, project_root?)` | 只删账本记录过的那份副本。 |
 
 `archive`/`restore` 成对，`promote`/`demote` 成对。**不删任何技能。**
+
+## 自动路由（0.3.0 新增）
+
+DSH 内核只把 `modelInvocable` 的技能列进目录，且是否调用仍由模型自行决定；被归档的长尾技能对它是不可见的。所以路由器在 `agent/pre-step` 上挂了一个监听器：
+
+1. 每个步骤先调 `next()` 得到正常决策；只处理 **`source.kind === 'user'` 的当轮新消息与主代理派给子代理的 `agent-message` 任务**（技能目录、旧的技能注入、路由卡自身、子代理结算通知都不算），跳过显式 `/技能名` 手势。
+2. 去掉代码块、URL 等噪音后，用双语 BM25F 对全部归档技能打分；保留不超过 3 个候选，且每个都要过绝对分数下限（默认 13）与相对截断（不低于第一名的 28%）。问候、算术、简单文件操作等低信号任务通常没有候选，**整张卡都不注入**。
+3. 有候选时，向该步骤追加一条有界的 `<system-reminder>`（`source: { kind: 'skill-router-advice', form: 'context' }`）。卡片列出候选名、匹配到的中文意图理由、一行描述，并指示模型：
+   - 若候选确实匹配当前任务（包括需求还很模糊的情况），**动手前先调用 `load_skill(name)` 读取并遵循正文**；
+   - 可以加载多个真正适用的技能；不要只凭卡片摘要执行；
+   - 都不贴切就忽略，也可用 `search_skills` 换关键词补充检索；
+   - 已归档技能只能用 `load_skill` 加载，内置 `skill` 工具加载不了它们。
+
+路由卡是持久化的 user-role context（与 DSH 内置技能目录的注入方式同源），只在有候选的轮次付几百字符的成本；路由异常只记警告并放行，绝不阻断对话。模型仍是最终语义闸门：路由器负责在正确时机把候选送到眼前，实际的正文阅读与遵循由模型按同一轮的指令完成。
+
+可选插件配置（写在 profile 的 `cordis.patch.yml` 该插件条目下）：`autoRoute`（默认 `true`）、`routeMaxCandidates`（默认 `3`，上限 6）、`minRouteScore`（默认 `13`）、`routeRelativeCutoff`（默认 `0.28`）。
+
+## 检索是怎么做的
+
+- 索引默认只收**已归档**技能（`include_catalog: true` 可收全部）。
+- 每个条目除 `name/desc/path/family/archived/source` 外，新增 `headings`（最多 32 个正文标题）与 `excerpt`（最多 1,600 字符纯文本摘录，去掉 frontmatter/代码块/Markdown 装饰）。旧索引没有这两个字段也能正常加载，重建一次即可获得更丰富的检索文本。
+- 查询侧：英文轻量词干化 + 中文二元组 + 一张手写中英领域概念表（调试、架构/重构、评审、测试、并行/多方案、验证、解释/教学、写作/去 AI 味、交接、调研、性能、类型、形式化、工单拆票、影响面等）把中文意图扩展成技能描述里实际出现的英文词。
+- 打分：类似 BM25F，按 `name(5.0) / desc(2.6) / headings(1.3) / excerpt(0.32)` 分字段词频加权，IDF 由当前索引语料计算；另有一小组**意图先验**（只对点名的高价值技能乘温和系数，只改排序，不创造新候选）。
+- 纯确定性、离线、零依赖；**不是神经网络 embedding**。它的「理解」来自概念表 + 语料词面匹配，因此同义说法不在表中时可能召回不到；这是当前有意的取舍（不增加每轮 LLM 调用与外部依赖）。
 
 ## 安装
 
@@ -48,17 +72,15 @@ dsh plugin --profile <profile> add github:lion231226/dsh-skill-router
 
 1. 先跑一次 `rebuild_skill_index`，让索引反映当前机器状态；
 2. `archive_skills("html-ppt, card-xiaohongshu, gsap-core")` 把不用的挪出去；
-3. 提相关需求时，模型看到目录里的 `skill-librarian`，会调 `search_skills` → `load_skill`；
-4. 需要长期放回目录：`restore_skills("html-ppt")`。
-
-**建议同时保留一个「地图技能」**：它的描述里写明「有索引存在」以及「哪些情况不该检索」（纯计算、常识问答、单文件小改）。没有这一句，模型没有理由相信自己漏看了什么。本插件的 `skill-librarian` 就是这条线索。
+3. 提相关需求时（无论描述清晰还是模糊），路由器在模型下一步前自动把候选注入当轮上下文，模型用 `load_skill` 读正文并照做；
+4. `skill-librarian` 与 `search_skills` 保留为显式兜底；需要长期放回原生目录：`restore_skills("html-ppt")`。
 
 ## 安全边界
 
 - **不删除**：归档/恢复只加删一行 frontmatter；提升/撤销只复制或删除账本记录过的那份副本。
 - **恢复前校验哈希**：归档后被改过的技能，恢复会报错而不是覆盖。
 - **提升有上限**：单技能 2000 文件 / 50MB，目标已存在不覆盖。
-- **不联网**：不抓取、不遥测、不读凭据。
+- **不联网**：不抓取、不遥测、不读凭据；自动路由只读本地索引与当轮用户文本。
 
 ## 测试
 
@@ -66,12 +88,13 @@ dsh plugin --profile <profile> add github:lion231226/dsh-skill-router
 npm test
 ```
 
-27 条断言：接线（mock ctx 下 7 个工具注册、必填参数归一、disposer 回收）、索引与账本逻辑（幂等、哈希校验、篡改拒绝、提升/撤销、上限、账本回填）、检索质量（对真实 448 条索引）。
+36 条断言，四个文件：接线（mock ctx 下 7 个工具 + `agent/pre-step` 钩子注册、必填参数归一、disposer 回收）、路由单测（概念扩展、模糊需求、无关任务不出候选、只取真实用户消息、路由卡渲染）、索引与账本逻辑（临时目录、哈希校验的恢复、篡改拒绝、提升/撤销、上限、账本回填）、检索质量（对真实索引跑回归样例）。
 
 ## 兼容性
 
 - 宿主：`dsh >= 0.2.0-rc.1`；Host-only 插件，无前端。
 - 读 `~/.dsh/skills-INDEX.json`，缺失时降级读 `.md`。
+- `@deepseek-ai/dsh-tools` 在运行时由宿主提供，故意**不**声明为普通 dependency，避免 pnpm 把旧副本提升到 profile 顶层遮蔽宿主包。
 
 ## 许可
 

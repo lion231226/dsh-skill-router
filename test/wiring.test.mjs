@@ -5,12 +5,17 @@ import { apply, inject } from '../index.js'
 
 const registered = []
 const disposed = []
+const hooks = new Map()
 const ctx = {
   tools: {
     register(tool) {
       registered.push(tool)
       return () => disposed.push(tool.name)
     },
+  },
+  on(event, listener) {
+    hooks.set(event, listener)
+    return () => disposed.push(`hook:${event}`)
   },
   logger: { info() {}, warn() {}, error() {} },
 }
@@ -28,6 +33,9 @@ check('inject 声明 tools 服务', () => {
 check('apply 不抛且注册 7 个工具', () => {
   dispose = apply(ctx)
   assert.equal(registered.length, 7, `实际 ${registered.length}: ${registered.map(t => t.name).join(',')}`)
+})
+check('注册 agent/pre-step 自动路由钩子', () => {
+  assert.equal(typeof hooks.get('agent/pre-step'), 'function')
 })
 check('工具名齐全', () => {
   const names = registered.map(t => t.name).sort()
@@ -57,9 +65,10 @@ check('必填参数声明正确（defineTool 已归一为 JSON Schema）', () =>
   assert.ok(requires(byName.demote_skill, 'name'))
   assert.ok(!requires(byName.search_skills, 'limit'), 'limit 应为可选')
 })
-check('disposer 释放全部 7 个', () => {
+check('disposer 释放全部 7 个工具和 pre-step 钩子', () => {
   dispose()
-  assert.equal(disposed.length, 7)
+  assert.equal(disposed.length, 8)
+  assert.ok(disposed.includes('hook:agent/pre-step'))
 })
 
 const failed = results.filter(r => !r.ok)

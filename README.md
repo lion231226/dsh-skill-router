@@ -18,13 +18,13 @@ The obvious fix is to mark long-tail skills `disable-model-invocation: true`. Th
 1. **The model can no longer see them at all.** Nothing tells it that a page-layout skill exists, so it writes the page from scratch.
 2. **The built-in `skill` tool refuses to load them.** It requires `modelInvocable`, and archived skills are not. You get `skill "x" is not available for model invocation`.
 
-This plugin closes both gaps.
+This plugin closes both gaps. Since **0.3.0** it also does not wait for the model to remember that an index exists: every new user task is automatically routed against the archived skills, and the top candidates are injected as a compact routing card in that same step.
 
 ## What it does
 
 | Tool | Behaviour |
 |---|---|
-| `search_skills(query, limit?)` | Searches an index of archived skills. Results carry the upstream source when known (`owner/repo#ref @sha`). Chinese keywords are expanded through a small alias table, so `幻灯片` finds `html-ppt`. |
+| `search_skills(query, limit?)` | Searches an index of archived skills. Results carry the upstream source when known (`owner/repo#ref @sha`). Bilingual concept expansion + BM25F over name, description, headings and a body excerpt: vague Chinese asks such as `代码太绕想重构` or `grill me on my plan` reach the right engineering skills, and `幻灯片` still finds `html-ppt`. |
 | `load_skill(name, max_chars?)` | Reads any skill body **by name, ignoring the invocation policy**, so archived skills load exactly like catalog ones. |
 | `rebuild_skill_index(include_catalog?)` | Rescans the local skill roots, records which skills are archived, attributes them to their upstream repository, and rewrites `~/.dsh/skills-INDEX.json` + `.md`. No external script. |
 | `archive_skills(names, reason?)` | Adds `disable-model-invocation: true` to the frontmatter and writes a ledger entry. Idempotent. |
@@ -34,9 +34,25 @@ This plugin closes both gaps.
 
 `archive` + `restore` are a pair; `promote` + `demote` are a pair. Nothing deletes a skill.
 
+## Automatic routing (0.3.0)
+
+DSH's built-in skill catalog only lists model-invocable skills, and the model still decides on its own whether to call `skill`. Archived skills are invisible to that catalog. The router therefore hooks `agent/pre-step`:
+
+1. For every step that claims a new direct user message or a delegated `agent-message` task for a subagent (catalog injections, old router cards and subagent settlement notices are ignored), it extracts the task text.
+2. It scores all archived skills with the bilingual BM25F retriever and keeps up to three candidates above an absolute floor and a relative top-score cutoff. Low-signal turns such as greetings, arithmetic or simple file operations produce no card at all.
+3. If candidates exist, it appends a bounded `<system-reminder>` (source `skill-router-advice`) to the step. The card names each candidate, why it matched, and one line of its description; it instructs the model to call `load_skill(name)` before acting on a matching skill, to ignore the card when nothing fits, and to use `search_skills` for a follow-up query.
+
+The route is advisory and durable: it is recorded in the session log like the built-in skill catalog, costs roughly a few hundred characters only on turns where candidates exist, and never blocks the conversation (a router error is logged and the step proceeds). The model remains the final semantic gate before instructions enter its reasoning; loading happens through `load_skill`, so it works for archived skills.
+
+`load_skill` also tells the model to use `load_skill` instead of the built-in `skill` tool when a skill's own instructions ask to load another (archived) skill.
+
+Optional plugin config (passed through the profile's `cordis.patch.yml`): `autoRoute` (default `true`), `routeMaxCandidates` (default `3`, capped 1–6), `minRouteScore` (default `13`), `routeRelativeCutoff` (default `0.28`).
+
 ## How it works
 
 - The index only contains skills that are **already** archived, so it is roughly the long tail and nothing else.
+- Each index entry now stores up to 32 headings and a 1,600-character plain-text excerpt (no code fences) in addition to name/description/family/source/path. Old index files without those fields still load; run `rebuild_skill_index` to gain the richer search text.
+- Retrieval uses a hand-curated bilingual intent table (Chinese phrases → English skill vocabulary) plus a small set of intent priors. It is deterministic, offline and dependency-free; it is not a neural embedding model.
 - `load_skill` reads `SKILL.md` directly. It does not go through the tool that enforces the invocation policy — that is the whole point.
 - The ledger lives at `~/.dsh/skill-router/ledger.json` and records `beforeSha256` for every archive, which is what makes `restore` safe.
 - Skills shipped by other plugins live inside their packages, have no `SKILL.md` under a skill root, and therefore cannot be archived. `search_skills` will not find them either; disable the plugin if you want them gone.
@@ -57,7 +73,7 @@ On DSH Desktop the profile is managed by the app — install it from the app's p
 
 1. `rebuild_skill_index` once, so the index reflects your machine.
 2. `archive_skills("html-ppt, card-xiaohongshu, gsap-core")` — or archive whatever you never use.
-3. Ask for something those skills cover. The model sees `skill-librarian` in its catalog, calls `search_skills`, then `load_skill`.
+3. Ask for something those skills cover, in clear or fuzzy wording. Before the model's next step the router injects the candidates; the model calls `load_skill` for the matching one and follows its instructions. `skill-librarian` and `search_skills` remain available as an explicit fallback.
 4. If you need one back in the catalog permanently: `restore_skills("html-ppt")`.
 
 Recommended companion: keep one small skill in your catalog whose description states *that an index exists* and when not to search it (pure arithmetic, common knowledge, one-file edits). Without that line the model has no reason to believe anything is missing. The plugin's own `skill-librarian` skill is that line.
@@ -75,7 +91,7 @@ Recommended companion: keep one small skill in your catalog whose description st
 npm test
 ```
 
-27 assertions across three files: plugin wiring with a mock context (7 tools register, required parameters normalise correctly, disposers release), index/manage logic in temp directories (iteration, hash-checked restore, tamper refusal, promote/demote, limits, ledger backfill), and search quality against a real 448-entry index.
+36 assertions across four files: plugin wiring with a mock context (7 tools + pre-step hook register, required parameters normalise correctly, disposers release), routing unit tests on a fixture index (concept expansion, fuzzy needs, no-candidate negatives, user-message filtering, card rendering), index/manage logic in temp directories (hash-checked restore, tamper refusal, promote/demote, limits, ledger backfill), and search quality against the real local index.
 
 ## Compatibility
 

@@ -8,9 +8,12 @@
 //   archive_skills / restore_skills     —— 移出/放回模型目录，带账本可回滚
 //   promote_skill / demote_skill        —— 提升到项目级 / 撤销
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { randomUUID } from 'node:crypto'
+import path from 'node:path'
 import { loadIndex, loadSkillBody, searchEntries } from './lib/search.js'
 import { buildIndex } from './lib/indexer.js'
 import { archiveSkills, restoreSkills, promoteSkill, demoteSkill } from './lib/manage.js'
+import { extractUserTask, routeTask, renderRoutingCard } from './lib/router.js'
 
 const MAX_TEXT = 60000
 
@@ -38,7 +41,8 @@ function formatResults(query, hits, total) {
     const src = h.source?.repo
       ? ` · 来源 ${h.source.repo}${h.source.ref ? '#' + h.source.ref : ''}${h.source.commit ? ' @' + h.source.commit.slice(0, 7) : ''}`
       : ''
-    lines.push(`- ${h.name}${h.family ? `（${h.family}）` : ''}${src} — ${short || '(无描述)'}`)
+    const why = Array.isArray(h.matchedConcepts) && h.matchedConcepts.length ? `［匹配：${h.matchedConcepts.slice(0, 3).join('、')}］` : ''
+    lines.push(`- ${h.name}${h.family ? `（${h.family}）` : ''}${src}${why} — ${short || '(无描述)'}`)
     lines.push(`  路径: ${h.path || '(索引未记录路径)'}`)
   }
   lines.push('', '下一步：调用 load_skill(name) 读取正文，再按正文里的流程执行。')
@@ -56,14 +60,30 @@ const OUTPUT_TEXT = {
 
 export const inject = ['tools']
 
-export function apply(ctx) {
+/** 自动路由注入的消息：沿用 user-role context 的形态，source 用插件自己的 kind（可持久化、其它消费者会忽略）。 */
+function routingMessage(text) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'skill-router-advice', form: 'context' },
+  }
+}
+
+export function apply(ctx, config = {}) {
   const disposers = []
+  const autoRoute = config?.autoRoute !== false
+  const routeOptions = {
+    max: Number.isFinite(config?.routeMaxCandidates) ? config.routeMaxCandidates : 3,
+    ...(Number.isFinite(config?.minRouteScore) ? { minScore: config.minRouteScore } : {}),
+    ...(Number.isFinite(config?.routeRelativeCutoff) ? { relativeCutoff: config.routeRelativeCutoff } : {}),
+  }
 
   // ── 1. 检索 ──────────────────────────────────────────────────────────────
   disposers.push(ctx.tools.register(defineTool({
     name: 'search_skills',
     description:
-      '检索本机的「长尾技能索引」：包含已从技能目录移出、模型平时看不见的技能（PPT/幻灯片模板、网页前端、营销文案、生图、视频、设计系统等）。只在任务需要专门模板/流程/领域规范、且当前技能目录里没有明确匹配时才调用；命中后用 load_skill 读正文。纯计算、常识问答、事实查询、单文件小改动、简单文本润色不要调用本工具。关键词中英文都可以，多个关键词用空格分隔。',
+      '检索本机的「长尾技能索引」：包含已从技能目录移出、模型平时看不见的技能（工程方法、需求澄清、调试、评审、测试、写作、PPT/幻灯片模板、网页前端、营销文案、生图、视频、设计系统等）。支持中英文关键词、概念扩展与模糊需求；命中后用 load_skill 读正文。任务到达时插件会自动检索并注入候选路由卡，本工具用于补充检索或换关键词重试。纯计算、常识问答、事实查询、单文件小改动、简单文本润色不要调用本工具。',
     parameters: {
       query: { type: 'string', required: true, description: '关键词，中英文均可，空格分隔多个词。例如 "gsap 滚动动画" 或 "ppt 幻灯片"。' },
       limit: { type: 'integer', description: '返回条数，默认 8，最大 50。' },
@@ -105,7 +125,10 @@ export function apply(ctx) {
         entries: index.entries,
         maxChars: args?.max_chars ?? 40000,
       })
-      const header = res.found ? `# 技能 ${args?.name}\n来源: ${res.path}\n\n` : ''
+      const header = res.found
+        ? `# 技能 ${args?.name}\n来源: ${res.path}\n资源目录: ${path.dirname(res.path)}\n\n` +
+          '> 技能路由提示：若本技能要求用内置 skill 工具加载其他技能但失败，请改用 load_skill("<技能名>") 加载（已归档技能只能由 load_skill 读取）；相对资源路径以资源目录为基准。\n\n'
+        : ''
       const out = header + res.text
       return {
         text: out.length > MAX_TEXT ? out.slice(0, MAX_TEXT) : out,
@@ -221,6 +244,31 @@ export function apply(ctx) {
       return { text: res.ok ? `已撤销提升：${res.name}\n删除 ${res.removed}` : `撤销失败：${res.reason}` }
     },
   })))
+
+  // ── 8. 任务到达时的自动路由：agent/pre-step 注入候选路由卡 ─────────────────
+  // DSH 自己的 skill 目录只列 model-invocable（常驻）技能，模型不会主动想起已归档的长尾。
+  // 这里在每条新的用户消息进入模型步骤前，自动检索索引并把 top 候选注入为 user-role context，
+  // 让模型先 load_skill 再动手——把「被动工具」变成「主动路由」。
+  if (autoRoute && typeof ctx.on === 'function') {
+    disposers.push(ctx.on('agent/pre-step', async (payload, next) => {
+      const decision = await next()
+      if (!decision || decision.kind !== 'enter') return decision
+      try {
+        const task = extractUserTask(payload?.messages)
+        if (!task) return decision
+        const index = loadIndex()
+        if (!index.entries.length) return decision
+        const hits = routeTask(index.entries, task, routeOptions)
+        if (!hits.length) return decision
+        const advice = routingMessage(renderRoutingCard(index.entries.length, hits))
+        return { ...decision, messages: [...decision.messages, advice] }
+      } catch (error) {
+        // 路由失败绝不能阻断正常对话：只记一条警告并放行。
+        ctx.logger?.warn?.(`[dsh-skill-router] 自动路由失败（已忽略）：${String(error)}`)
+        return decision
+      }
+    }))
+  }
 
   // 启动自检
   try {

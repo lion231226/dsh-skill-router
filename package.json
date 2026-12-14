@@ -1,6 +1,6 @@
 {
   "name": "dsh-skill-router",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Search, load, archive and promote DSH skills without paying their context cost.",
   "type": "module",
   "license": "MIT",
@@ -19,7 +19,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node test/wiring.test.mjs && node test/tools.test.mjs && node test/search.test.mjs"
+    "test": "node test/wiring.test.mjs && node test/routing.test.mjs && node test/tools.test.mjs && node test/search.test.mjs"
   },
   "keywords": [
     "dsh",
