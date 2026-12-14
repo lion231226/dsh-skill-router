@@ -13,7 +13,7 @@ import path from 'node:path'
 import { loadIndex, loadSkillBody, searchEntries } from './lib/search.js'
 import { buildIndex } from './lib/indexer.js'
 import { archiveSkills, restoreSkills, promoteSkill, demoteSkill } from './lib/manage.js'
-import { extractUserTask, routeTask, renderRoutingCard } from './lib/router.js'
+import { extractUserTask, routeTask, renderRoutingCard, clarificationFor } from './lib/router.js'
 
 const MAX_TEXT = 60000
 
@@ -259,8 +259,9 @@ export function apply(ctx, config = {}) {
         const index = loadIndex()
         if (!index.entries.length) return decision
         const hits = routeTask(index.entries, task, routeOptions)
-        if (!hits.length) return decision
-        const advice = routingMessage(renderRoutingCard(index.entries.length, hits))
+        const clarification = clarificationFor(task)
+        if (!hits.length && !clarification?.needed) return decision
+        const advice = routingMessage(renderRoutingCard(index.entries.length, hits, { clarification }))
         return { ...decision, messages: [...decision.messages, advice] }
       } catch (error) {
         // 路由失败绝不能阻断正常对话：只记一条警告并放行。

@@ -22,7 +22,8 @@
    - `extractUserTask` 只取 `source.kind === 'user'` 或 `agent-message` 的 user-role 消息；跳过技能目录、旧路由卡、技能注入、子代理结算通知。
    - `cleanTaskText` 去掉代码块/URL，跳过显式 `/技能名` 手势。
    - `routeTask` 取 top 候选，须同时满足 `score >= minScore(13)` 与 `score >= top * 0.28`，最多 3 个；否则返回空。
-   - `renderRoutingCard` 输出有界 `<system-reminder>`，含候选名、中文匹配理由、一行描述及使用规则。
+   - `clarificationFor` 识别「口语化但没有说清哪类测试」的测试请求（如「测试一下」「跑测试」「帮我测试一下这个功能」「运行一下测试」）：不丢弃这些说法，也不直接押注 TDD，而是返回澄清问题。
+   - `renderRoutingCard` 输出有界 `<system-reminder>`，含候选名、中文匹配理由、一行描述及使用规则；当 `clarification.needed` 为真时切换为澄清模式——要求模型先不要加载或执行任何技能，先用一句话问清用户指的是哪类测试，候选仅作条件性暂列建议；即便候选为空也会注入这张澄清卡。
 4. **注入（index.js）**：在 `agent/pre-step` 监听器中先 `await next()`，仅在 `decision.kind === 'enter'` 时追加一条 `source: { kind: 'skill-router-advice', form: 'context' }` 的 user-role context；路由异常只记警告并放行。可通过配置 `autoRoute` / `routeMaxCandidates` / `minRouteScore` / `routeRelativeCutoff` 调整。
 5. **加载（index.js `load_skill`）**：返回来源、资源目录及提示：若正文要求用内置 `skill` 工具加载其它已归档技能而失败，改用 `load_skill`。
 
@@ -40,6 +41,6 @@
 
 ## 验收
 
-- `npm test`：38 条断言全过（接线 7、路由 8、索引账本 13、检索回归 10）。其中回归用例确认口语「我们来测试一下 / 帮我测试一下这个功能」不误报 TDD 或原型技能，而「用 TDD 做功能 / 给函数写单元测试」仍命中测试类技能。
+- `npm test`：38 条断言全过（接线 7、路由 8、索引账本 13、检索回归 10）。回归用例确认口语「测试 / 测试一下 / 跑测试 / 运行一下测试 / 帮我测试一下这个功能」仍会进入路由并标记澄清，且路由卡明确要求先询问；具体测试需求「用 TDD 做功能 / 给函数写单元测试 / 补回归测试」则直接命中测试类技能、不要求澄清。
 - 真实 624 个有效技能 / 517 个已归档 / 517 条索引，零缺失、零陈旧、100 个新装技能全在索引中。
 - 实机：`search_skills("代码太绕想重构")` 新排序生效；子代理探针在上下文中观察到注入的路由卡与正确候选。

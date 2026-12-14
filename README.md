@@ -44,6 +44,8 @@ DSH's built-in skill catalog only lists model-invocable skills, and the model st
 
 The route is advisory and durable: it is recorded in the session log like the built-in skill catalog, costs roughly a few hundred characters only on turns where candidates exist, and never blocks the conversation (a router error is logged and the step proceeds). The model remains the final semantic gate before instructions enter its reasoning; loading happens through `load_skill`, so it works for archived skills.
 
+**Colloquial, underspecified testing asks trigger a clarification instead of being dropped or forcing TDD.** Phrases such as `测试一下`, `跑测试`, `帮我测试一下这个功能` or `运行一下测试` still route and still retrieve candidates. When the task does not say which kind of testing is meant (write/add automated tests, run the existing suite, or do functional/UI acceptance), the injected card switches to clarification mode: it explicitly tells the model **not to load or run any skill yet and to first ask one short question — which kind of testing do you mean?** Candidates are listed only as conditional suggestions if the answer turns out to be test authoring. Concrete asks such as `用 TDD 做一个新功能` or `给这个函数写个单元测试` skip clarification and go straight to test-skill candidates.
+
 `load_skill` also tells the model to use `load_skill` instead of the built-in `skill` tool when a skill's own instructions ask to load another (archived) skill.
 
 Optional plugin config (passed through the profile's `cordis.patch.yml`): `autoRoute` (default `true`), `routeMaxCandidates` (default `3`, capped 1–6), `minRouteScore` (default `13`), `routeRelativeCutoff` (default `0.28`).
@@ -91,7 +93,7 @@ Recommended companion: keep one small skill in your catalog whose description st
 npm test
 ```
 
-38 assertions across four files: plugin wiring with a mock context (7 tools + pre-step hook register, required parameters normalise correctly, disposers release), routing unit tests on a fixture index (concept expansion, fuzzy needs, no-candidate negatives, user-message filtering, card rendering), index/manage logic in temp directories (hash-checked restore, tamper refusal, promote/demote, limits, ledger backfill), and search quality against the real local index.
+38 assertions across four files: plugin wiring with a mock context (7 tools + pre-step hook register, required parameters normalise correctly, disposers release), routing unit tests on a fixture index (concept expansion, fuzzy needs, no-candidate negatives, user-message filtering, card rendering), index/manage logic in temp directories (hash-checked restore, tamper refusal, promote/demote, limits, ledger backfill), and search quality against the real local index (colloquial testing asks must route and require clarification; specific test asks route directly to test skills).
 
 ## Compatibility
 
