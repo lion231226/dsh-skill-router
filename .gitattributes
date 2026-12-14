@@ -1,0 +1,2 @@
+# Fixture files are compared byte-for-byte with the generator output; never let Git rewrite their line endings.
+test/fixtures/home/** -text

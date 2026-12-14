@@ -7,7 +7,18 @@
 //   rebuild_skill_index                 —— 扫本地技能根重建索引（含来源归因）
 //   archive_skills / restore_skills     —— 移出/放回模型目录，带账本可回滚
 //   promote_skill / demote_skill        —— 提升到项目级 / 撤销
-import { defineTool } from '@deepseek-ai/dsh-tools'
+// 宿主运行时由 DSH 注入 @deepseek-ai/dsh-tools；干净检出/纯 Node 测试环境没有它时退回最小 shim，
+// 避免 CI 依赖开发者本地 node_modules 联接（0.5.0 评审 M1）。真正的宿主包优先，绝不遮蔽它。
+let defineTool
+try {
+  ;({ defineTool } = await import('@deepseek-ai/dsh-tools'))
+} catch (error) {
+  if (error?.code === 'ERR_MODULE_NOT_FOUND' && /@deepseek-ai\/dsh-tools/.test(String(error?.message ?? ''))) {
+    ;({ defineTool } = await import('./lib/define-tool-shim.js'))
+  } else {
+    throw error
+  }
+}
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -176,10 +187,15 @@ export function apply(ctx, config = {}) {
   function entriesFor(cwd = process.cwd(), opts = {}) {
     const base = readIndex().entries
     const projectRoots = projectRootsFor(cwd)
+    // 0.5.0 评审 M6：已安装托管远程来源中未归档（普通）技能也必须可经 search_skills/load_skill 找到；
+    // 归档的托管技能已在全局索引（带归因/信任），这里只动态补入未归档的托管技能。
+    const managedRoots = userRoots().filter(r => r.kind === 'managed')
+    const extraRoots = [...projectRoots, ...managedRoots]
+    const managedIds = new Set(managedRoots.map(r => r.id))
     const includeQuarantined = opts.includeQuarantined === true
     // 性能快路径（评审 M7）：无项目级根时直接复用索引 entries 数组引用，让 search.js 的
     // WeakMap BM25 语料缓存跨轮命中；只有确实存在隔离条目需要过滤时才创建缓存后的派生数组。
-    if (projectRoots.length === 0) {
+    if (extraRoots.length === 0) {
       const q = quarantinedSet()
       let anyFiltered = false
       for (const e of base) {
@@ -195,7 +211,7 @@ export function apply(ctx, config = {}) {
       derivedEntriesCache.set(base, { mode: cacheMode, sig, arr })
       return arr
     }
-    const projectSig = projectRoots.map(root => {
+    const projectSig = extraRoots.map(root => {
       let s = ''
       try {
         const st = fs.statSync(root.dir)
@@ -218,7 +234,7 @@ export function apply(ctx, config = {}) {
     if (cachedProject && cachedProject.base === base && cachedProject.qSig === qSig && cachedProject.projectSig === projectSig && Date.now() - cachedProject.at < 30000) {
       return cachedProject.arr
     }
-    const extra = projectRoots.length ? scanSkills(projectRoots).filter(s => !s.invalid) : []
+    const extra = extraRoots.length ? scanSkills(extraRoots).filter(s => !s.invalid) : []
     const quarantined = quarantinedSet()
     const byName = new Map()
     for (const e of base) {
@@ -226,6 +242,8 @@ export function apply(ctx, config = {}) {
       byName.set(String(e.name).toLowerCase(), e)
     }
     for (const s of extra) {
+      const isManaged = managedIds.has(s.root)
+      if (isManaged && s.archived) continue
       if (guardEnabled) {
         const key = scanKeyFor(s)
         let scan = scanCache.get(key)
@@ -235,7 +253,7 @@ export function apply(ctx, config = {}) {
         if (scan?.verdict === 'block') {
           // 项目级恶意技能只在本项目 cwd 的可见集合里排除，不写入按名字唯一的全局隔离区：
           // 否则项目 A 的 shared-helper 会把全局/其它项目的同名良性技能一起封掉（评审 M5）。
-          audit({ event: 'guard_block', name: s.name, scope: 'project', riskScore: scan.riskScore, rules: (scan.findings ?? []).slice(0, 6).map(f => f.id), blockedPath: s.file })
+          audit({ event: 'guard_block', name: s.name, scope: isManaged ? 'managed' : 'project', riskScore: scan.riskScore, rules: (scan.findings ?? []).slice(0, 6).map(f => f.id), blockedPath: s.file })
           continue
         }
       }
@@ -243,7 +261,7 @@ export function apply(ctx, config = {}) {
         name: s.name, desc: s.desc, path: s.file, family: s.family, archived: s.archived,
         source: null, headings: s.headings ?? [], excerpt: s.excerpt ?? '', sha256: s.sha256 ?? null,
         dirSha256: s.dirSha256 ?? null, dirFileCount: s.dirFileCount ?? null,
-        trust: null, scope: 'project', root: s.root,
+        trust: null, scope: isManaged ? 'managed' : 'project', root: s.root,
       })
     }
     const out = [...byName.values()]
@@ -846,7 +864,9 @@ export function apply(ctx, config = {}) {
   // 设置页「技能路由」健康面板（仅 web 宿主生效；headless/CLI 静默降级不阻塞插件）
   try {
     const disposeUi = registerUiPanel(ctx, {
-      home, version: VERSION, audit, readIndex,
+      home, version: VERSION, readIndex,
+      // UI 的写操作必须可审计：这里不用吞错的 audit 包装，写失败要抛给路由层返回 500 audit_failed（评审 R4）。
+      audit: (event) => appendAudit(event, { file: auditFile }),
       diskSkills: () => scanSkills(userRoots()).filter(s => !s.invalid),
       userRoots, projectRootsFor: (cwd) => projectRootsFor(cwd),
       readQuarantine: () => loadQuarantine(quarantinePath),

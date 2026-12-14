@@ -2,17 +2,17 @@
 
 本文件按版本记录用户可见的变更；格式参考 Keep a Changelog。版本号遵循仓库 `package.json`。
 
-## [0.5.0] — 待发布（开发中）
+## [0.5.0] — 2026-12-14
 
-> 占位：以下为开发分支进展，最终条目、验证数字与发布日期由 Lead 在发布 v0.5.0 前核对补全。
+基线：0.4.0 的「静态守卫 + 自动路由」升级为运行时护栏、远程来源、反馈闭环、自包含 CI 与真实设置页。验证：`npm test` **238 条断言 / 16 个文件**全部通过；`npm run eval` 真实 517 索引 129 条评测 PASS；净临时 HOME + `DSH_SKILL_ROUTER_FIXTURE=1` 下 `npm test` / `npm run eval` 全过。详见 `docs/superpowers/specs/2026-12-14-router-0.5-pdca-report.md` 与同目录 `router-0.5-review.md`。
 
 ### Added
 
-- **运行时工具护栏（优先 1）**：`lib/runtime-guard.js` 与会话级信任追踪、工具调用前评估、策略配置与审计事件（待 Lead 发布前核对摘要）。
+- **运行时工具护栏（优先 1）**：`lib/runtime-guard.js` 安装真实 DSH `tools/pre-execute` waterfall；`load_skill` 成功加载未信任（local/unknown）技能后，对凭据路径/外传/破坏性/下载执行工具调用返回 `ask`（无审批通道/无 agent 时宿主自动拒绝）或配置 `deny`；按会话隔离、`session/disposed`/dispose 清理、策略/审计/doctor 摘要。真实 hook 契约见 `docs/superpowers/specs/2026-12-14-runtime-guard-findings.md`。
 - **自包含 CI 与发布纪律（优先 2）**：`tools/make-fixture.mjs` 动态读取最新评测集生成合成 HOME（`~/.dsh/skills` + `~/.dsh/skills-INDEX.json/.md` + fixture 标记），`test/ci.test.mjs` 覆盖夹具契约与净环境子进程；`.github/workflows/ci.yml` 在 Ubuntu/Windows + Node 24 上以合成 HOME 运行 hermetic 测试与评测；`test/eval.test.mjs`、`test/guard.test.mjs` 支持真实/合成/自动兜底三种模式并保留原有断言，新增 hermetic 断言；新增 `docs/CI.md` 与 `CHANGELOG.md`。
-- **来源管理二阶段（优先 3）**：远程 Git 来源的 `sync_skill_sources` plan/apply/rollback、校验与签名选项（待 Lead 发布前核对摘要）。
-- **检索反馈闭环与评测增强（优先 4）**：本地 `skill_feedback` 正负反馈、有界排序 boost、`doctor` 摘要；评测集扩充元对话噪声/多意图/新泛化正反例（待 Lead 发布前核对摘要与实测数字）。
-- **技能路由设置页/健康面板（优先 5）**：DSH Web 设置页、健康摘要、隔离释放与降级行为（待 Lead 发布前核对摘要与实机证据）。
+- **来源管理二阶段（优先 3）**：`sources.json` `remoteSources`；`sync_skill_sources` `plan`（安全暂存克隆 + diff + 静态扫描 + 清单/签名检查）、`apply`（必须匹配 `confirm_commit`、任何 block 拒绝且旧安装/备份不动、可选 Ed25519 清单签名校验、备份 + 原子切换 + `sources-state.json` + 审计 + 重建）、`rollback`（多级恢复）；托管根自动纳入来源根与 `ctx.skills.registerProvider` 运行时目录；`collectRuntimeSkills` 适配宿主运行时技能；设计见 `docs/superpowers/specs/2026-12-14-source-sync-design.md`。
+- **检索反馈闭环与评测增强（优先 4）**：本地 `feedback.json` + `skill_feedback` 工具；每技能最近 20 条有界 ±0.15 boost，只重排已过门槛候选、不新增候选；`skill_doctor`/`route_preview`/UI 可显示。评测集 95 → 129 条（+8 多意图、+17 元对话噪声，旧 95 与旧阈值保留）：Top1/Top3 100%、多意图 8/8、元噪声 17/17、综合跳过 29/29、综合澄清 100%；元对话不再误触发 TDD/评审/翻译技能。评估文档 `2026-12-14-retrieval-feedback-eval.md`（本版不引入在线/本地模型依赖）。
+- **技能路由设置页/健康面板（优先 5）**：`lib/ui-panel.js` 的 `GET /api/skill-router/health`、`POST /api/skill-router/release-quarantine`（`auth:'required'` + 同源 + 白名单 + confirm + 审计，复用 `releaseSkill → rebuildIndexInternal`）；`lib/client.js` lazy-CJS 注册 `settings.section`，显示版本/索引/漂移/隔离/来源/审计/反馈，可带理由确认释放并重新扫描；真实 DSH 窗口与真实 Chrome+React E2E 证据、截图见 `docs/UI.md`、`docs/screenshots/`。
 
 ### Changed
 
@@ -22,7 +22,8 @@
 
 ### Fixed
 
-- 待补：0.5.0 开发周期内修复的缺陷（由 Lead 汇总）。
+- 设置页真实浏览器 E2E 发现并修复 3 个显示缺陷：隔离时间与 React 子元素拼接成 `[object Object]`；审计字段 `source=ui via=ui` 无间隔；统计网格 5+1 换行/错误态重试按钮占满整行。真实 DSH 窗口复验通过。
+- 独立 verifier-05 在隔离快照 `b0b128b` 上审查与对抗测试的 Must-fix 及修复见 PDCA 报告「Check/Act」与评审报告（发布前回填）。
 - Windows 与 Linux 均可复现净环境测试（环境变量 `DSH_SKILL_ROUTER_HOME` / `HOME` / `USERPROFILE` / `DSH_SKILL_ROUTER_FIXTURE`）。
 
 ## [0.4.0] — 2026-12-14
