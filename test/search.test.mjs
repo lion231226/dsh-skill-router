@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { loadIndex, clearIndexCache, searchEntries, loadSkillBody, indexStats } from '../lib/search.js'
+import { loadIndex, clearIndexCache, searchEntries, loadSkillBody, indexStats, normalizeBoosts, applyScoreBoosts, MAX_BOOST } from '../lib/search.js'
 import { routeTask, clarificationFor, renderRoutingCard } from '../lib/router.js'
 
 const results = []
@@ -170,6 +170,91 @@ check('load_skill 对不存在技能给出相近建议', () => {
   const res = loadSkillBody('gsap-scroltrigger', { entries: index.entries })
   assert.equal(res.found, false)
   assert.match(res.text, /相近|索引里有/)
+})
+
+// ── 0.5.0：反馈 boosts 只作用于已有候选、有界、可解释，旧 3 参数调用保持完全兼容 ──────────────
+const boostFixture = [
+  {
+    name: 'alpha-writer', family: 'test',
+    desc: 'write clear release notes and project changelog', headings: ['release notes'],
+    excerpt: 'write release notes for a release',
+  },
+  {
+    name: 'beta-writer', family: 'test',
+    desc: 'write clear release notes and project changelog', headings: ['release notes'],
+    excerpt: 'write release notes for a release',
+  },
+  {
+    name: 'gamma-unrelated', family: 'test',
+    desc: 'invoice accounting payroll ledger', headings: ['payroll'],
+    excerpt: 'accounting ledger for payroll',
+  },
+]
+
+check('searchEntries 旧 3 参数兼容；第 4 参数支持 boosts Map / 普通对象 / {boosts}', () => {
+  const query = 'write clear release notes changelog'
+  const legacy = searchEntries(boostFixture, query, 5)
+  assert.equal(legacy.length, 2, legacy.map(h => h.name).join(','))
+  assert.equal(legacy[0].name, 'alpha-writer', '同分时按名字排序，alpha 在前')
+  const plain = searchEntries(boostFixture, query, 5, { 'beta-writer': 0.15 })
+  const map = searchEntries(boostFixture, query, 5, new Map([['beta-writer', 0.15]]))
+  const wrapped = searchEntries(boostFixture, query, 5, { boosts: { 'beta-writer': 0.15 } })
+  assert.deepEqual(plain, map)
+  assert.deepEqual(plain, wrapped)
+  assert.equal(plain[0].name, 'beta-writer', '正 boost 应让同分候选排到前面')
+  assert.ok(plain[0].score > legacy.find(h => h.name === 'beta-writer').score, 'boost 后分数应提高')
+  assert.equal(plain[0].baseScore, legacy.find(h => h.name === 'beta-writer').score)
+  assert.equal(plain[0].boost, 0.15)
+  // 空 boosts / 无 boosts 不添加解释字段、排序与原调用一致
+  const emptyMaps = [
+    searchEntries(boostFixture, query, 5, {}),
+    searchEntries(boostFixture, query, 5, { boosts: {} }),
+    searchEntries(boostFixture, query, 5, new Map()),
+    searchEntries(boostFixture, query, 5, { boosts: new Map() }),
+  ]
+  for (const hits of emptyMaps) {
+    assert.deepEqual(hits, legacy)
+    assert.equal('baseScore' in hits[0], false)
+    assert.equal('boost' in hits[0], false)
+  }
+})
+
+check('searchEntries boosts：有界 ±0.15、clamp 防恶意系数、负 boost 不归零、不凭空创造候选、不修改输入', () => {
+  assert.equal(MAX_BOOST, 0.15)
+  const query = 'write clear release notes changelog'
+  const base = searchEntries(boostFixture, query, 5)
+  const baseBeta = base.find(h => h.name === 'beta-writer').score
+  const plus = searchEntries(boostFixture, query, 5, { boosts: { 'beta-writer': 100 } })
+  assert.equal(plus[0].name, 'beta-writer')
+  assert.equal(plus[0].boost, 0.15, '超大正系数必须被 clamp 到 +MAX_BOOST')
+  assert.equal(plus[0].score, Math.round(baseBeta * 1.15 * 100) / 100)
+  assert.ok(plus[0].score <= Math.round(baseBeta * (1 + MAX_BOOST) * 100) / 100 + 1e-9)
+  // 负 boost：最多降 15%，分数仍为正；beta 仍保留在候选里（未归零/未消失）
+  const minus = searchEntries(boostFixture, query, 5, { boosts: new Map([['beta-writer', -100], ['gamma-unrelated', 100]]) })
+  assert.equal(minus.length, 2, `不得凭空新增零匹配候选: ${minus.map(h => h.name).join(',')}`)
+  assert.ok(!minus.some(h => h.name === 'gamma-unrelated'), '无关技能即使有正 boost 也不能出现')
+  const negBeta = minus.find(h => h.name === 'beta-writer')
+  assert.equal(negBeta.boost, -0.15, '超大负系数必须被 clamp 到 -MAX_BOOST')
+  assert.equal(negBeta.score, Math.round(baseBeta * 0.85 * 100) / 100)
+  assert.ok(negBeta.score > 0, '负 boost 不应把分数变成 0 或负数')
+  assert.equal(minus[0].name, 'alpha-writer')
+  // gamma 仍有 0 分命中时也不会因 boost 被创建（查询不匹配）
+  assert.equal(searchEntries(boostFixture, 'payroll', 5, { boosts: { 'alpha-writer': 0.15 } })[0].name, 'gamma-unrelated')
+  // 真实索引对照：0 命中查询不因 boosts 产生候选
+  assert.equal(searchEntries(index.entries, '复利', 8, { boosts: { 'diagnosing-bugs': 0.15 } }).length, 0)
+  // normalizeBoosts 过滤非数字/越界并归一化键
+  const normalized = normalizeBoosts({ ' Beta-Writer ': 5, bad: '0.15', nan: NaN, zero: 0, neg: -5 })
+  assert.equal(normalized.get('beta-writer'), 0.15)
+  assert.equal(normalized.get('bad'), undefined)
+  assert.equal(normalized.get('zero'), undefined)
+  assert.equal(normalized.get('neg'), -0.15)
+  // applyScoreBoosts 不修改原候选对象
+  const original = [{ name: 'beta-writer', score: 2 }]
+  const boosted = applyScoreBoosts(original, { 'beta-writer': 0.1 })
+  assert.equal(original[0].score, 2)
+  assert.equal(original[0].baseScore, undefined)
+  assert.equal(boosted[0].score, 2.2)
+  assert.equal(boosted[0].baseScore, 2)
 })
 
 const failed = results.filter(r => !r.ok)

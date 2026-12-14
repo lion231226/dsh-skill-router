@@ -1,14 +1,55 @@
-// 评测阈值测试：在真实索引上运行 tools/eval-routing.mjs 的评测逻辑，对指标设门禁。
+// 评测阈值测试：默认在真实索引上运行 tools/eval-routing.mjs 的评测逻辑，对指标设门禁。
 // 阈值在 tools/eval-routing.mjs 的 THRESHOLDS 中集中定义（刻意留有余量，不按 100% 过拟合）。
+//
+// Hermetic 模式（0.5.0）：
+//   - 有真实 ~/.dsh/skills-INDEX.json 且未要求 fixture（DSH_SKILL_ROUTER_FIXTURE=1）→ 继续测真实索引；
+//   - DSH_SKILL_ROUTER_HOME / HOME 指向由 tools/make-fixture.mjs 生成的合成 HOME（带 marker）→ 测合成索引，
+//     并额外断言索引来源、fixture 标记、规模与技能文件确实位于该合成 HOME 内；
+//   - 真实索引缺失（或强制 fixture 但未提供合成 HOME）→ 在系统临时目录自动生成合成 fixture 后评测。
+// 注意：lib/search.js 在模块加载时读取 DSH_SKILL_ROUTER_HOME，因此必须在 import eval-routing 之前确定环境。
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import {
-  evaluateRouting, formatReport, formatVerbose, THRESHOLDS, EVAL_DATASET, BASELINE_0_3_0,
-} from '../tools/eval-routing.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const FIXTURE_MARKER = '.skill-router-fixture.json'
+const realHome = os.homedir()
+const indexAt = (h) => path.join(h, '.dsh', 'skills-INDEX.json')
+const hasIndex = (h) => { try { return fs.statSync(indexAt(h)).isFile() } catch { return false } }
+const isFixtureHome = (h) => fs.existsSync(path.join(h, FIXTURE_MARKER))
+const forceFixture = process.env.DSH_SKILL_ROUTER_FIXTURE === '1'
+
+let home = process.env.DSH_SKILL_ROUTER_HOME || realHome
+let mode = 'real'
+let generatedFixtureHome = null
+if (forceFixture) {
+  if (isFixtureHome(home) && hasIndex(home)) {
+    mode = 'fixture-explicit'
+  } else {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-router-eval-fixture-'))
+    process.env.DSH_SKILL_ROUTER_HOME = home
+    generatedFixtureHome = home
+    mode = 'fixture-auto'
+  }
+} else if (hasIndex(home)) {
+  mode = isFixtureHome(home) ? 'fixture-explicit' : 'real'
+} else {
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-router-eval-fixture-'))
+  process.env.DSH_SKILL_ROUTER_HOME = home
+  generatedFixtureHome = home
+  mode = 'fixture-auto'
+}
+console.log(`eval mode: ${mode}`)
+
+const {
+  evaluateRouting, formatReport, formatVerbose, THRESHOLDS, EVAL_DATASET, BASELINE_0_3_0,
+} = await import('../tools/eval-routing.mjs')
+const { generateFixture, FIXTURE_MIN_ENTRIES } = await import('../tools/make-fixture.mjs')
+if (mode === 'fixture-auto') generateFixture({ outDir: home, dataset: EVAL_DATASET })
+const isFixtureMode = mode !== 'real'
 const result = evaluateRouting()
 const m = result.metrics
 
@@ -39,7 +80,22 @@ check('评测集覆盖五类场景且规模合理（防止靠删样本过门禁�
   assert.ok(EVAL_DATASET.noise.length >= 10, '噪声样本不足')
 })
 
-check('真实索引已加载（> 300 条）', () => {
+check('运行环境明确：真实索引或合成 fixture（来源与隔离边界可验证）', () => {
+  assert.equal(path.resolve(result.index.source), path.resolve(indexAt(home)), `索引来源 ${result.index.source} 不在预期的 HOME=${home} 内`)
+  if (isFixtureMode) {
+    assert.ok(fs.existsSync(path.join(home, FIXTURE_MARKER)), `合成 HOME 缺少 ${FIXTURE_MARKER}`)
+    assert.equal(mode === 'fixture-auto', generatedFixtureHome !== null, 'fixture-auto 必须由本测试生成临时 HOME')
+    assert.ok(result.index.entries >= FIXTURE_MIN_ENTRIES, `合成索引只有 ${result.index.entries} 条，应 >= ${FIXTURE_MIN_ENTRIES}`)
+    assert.ok(fs.existsSync(path.join(home, '.dsh', 'skills', 'ab-test-setup', 'SKILL.md')), '合成技能根缺少 ab-test-setup/SKILL.md')
+    assert.equal(result.passed, true, `合成 fixture 评测门禁失败: ${result.failures.join('; ')}`)
+    assert.equal(result.failures.length, 0)
+  } else {
+    assert.equal(mode, 'real')
+    assert.equal(generatedFixtureHome, null)
+  }
+})
+
+check('索引已加载（> 300 条；真实索引或合成 fixture）', () => {
   assert.ok(result.index.entries > 300, `索引只有 ${result.index.entries} 条（${result.index.source}）`)
 })
 
@@ -138,4 +194,5 @@ check('CLI 可独立 node 运行（--json 输出可解析且退出码 0）', () 
 const failed = results.filter(r => !r.ok)
 console.log(results.map(r => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.ok ? '' : '  → ' + r.why}`).join('\n'))
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
+if (generatedFixtureHome) { try { fs.rmSync(generatedFixtureHome, { recursive: true, force: true }) } catch { /* ignore */ } }
 process.exit(failed.length ? 1 : 0)

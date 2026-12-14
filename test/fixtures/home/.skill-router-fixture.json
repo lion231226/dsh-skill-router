@@ -1,0 +1,7 @@
+{
+  "fixture": true,
+  "generator": "tools/make-fixture.mjs",
+  "schemaVersion": 3,
+  "entries": 360,
+  "coreSkills": 31
+}

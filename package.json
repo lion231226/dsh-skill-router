@@ -1,11 +1,12 @@
 {
   "name": "dsh-skill-router",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Search, load, archive and promote DSH skills without paying their context cost.",
   "type": "module",
   "license": "MIT",
   "exports": {
     ".": "./index.js",
+    "./client": "./lib/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
@@ -19,7 +20,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node test/wiring.test.mjs && node test/guard.test.mjs && node test/store.test.mjs && node test/watchdog.test.mjs && node test/sources.test.mjs && node test/routing.test.mjs && node test/tools.test.mjs && node test/search.test.mjs && node test/eval.test.mjs && node test/integration.test.mjs && node test/security-regressions.test.mjs",
+    "test": "node test/wiring.test.mjs && node test/runtime-guard.test.mjs && node test/guard.test.mjs && node test/store.test.mjs && node test/watchdog.test.mjs && node test/sources.test.mjs && node test/source-sync.test.mjs && node test/routing.test.mjs && node test/feedback.test.mjs && node test/tools.test.mjs && node test/search.test.mjs && node test/ui-panel.test.mjs && node test/eval.test.mjs && node test/integration.test.mjs && node test/security-regressions.test.mjs && node test/ci.test.mjs",
     "eval": "node tools/eval-routing.mjs"
   },
   "keywords": [
@@ -41,6 +42,12 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   }
 }

@@ -1,0 +1,60 @@
+name: CI
+
+# 0.5.0：每次 push / PR 在干净 runner 上以合成 HOME（无真实 ~/.dsh 索引与技能）验证全量测试与路由评测。
+# 测试与评测只读本地生成物，不访问网络、不需要任何 secrets；唯一的外部命令是 npm install。
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hermetic:
+    name: Hermetic tests (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [24]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          # 仓库当前没有 package-lock.json，不使用需要 lockfile 的 npm cache。
+
+      # 仓库当前没有 package-lock.json，因此使用 npm install；无运行时依赖，无 audit/fund 网络请求。
+      - name: Install package metadata (no lockfile)
+        run: npm install --no-audit --no-fund
+
+      # 生成合成 HOME，并把环境写入 GITHUB_ENV 供后续步骤继承：
+      #   DSH_SKILL_ROUTER_HOME -> lib/* 通过它解析 .dsh 索引、技能根、隔离区与审计路径
+      #   HOME / USERPROFILE    -> os.homedir() 也指向合成 HOME（guard 校准、M7 性能样本、真实隔离文件保护）
+      #   DSH_SKILL_ROUTER_FIXTURE=1 -> 要求 eval/guard 明确走 fixture 分支并输出 fixture 模式
+      - name: Generate hermetic fixture HOME
+        shell: bash
+        run: |
+          set -euo pipefail
+          FIXTURE_HOME="$RUNNER_TEMP/dsh-skill-router-fixture-home"
+          node tools/make-fixture.mjs --out "$FIXTURE_HOME"
+          {
+            echo "DSH_SKILL_ROUTER_HOME=$FIXTURE_HOME"
+            echo "DSH_SKILL_ROUTER_FIXTURE=1"
+            echo "HOME=$FIXTURE_HOME"
+            echo "USERPROFILE=$FIXTURE_HOME"
+          } >> "$GITHUB_ENV"
+
+      - name: Hermetic self-test (fixture contract + clean-HOME subprocesses)
+        run: node test/ci.test.mjs
+
+      - name: Full test suite (hermetic fixture HOME)
+        run: npm test
+
+      - name: Routing evaluation (hermetic fixture index)
+        run: npm run eval

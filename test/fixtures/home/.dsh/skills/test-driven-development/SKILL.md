@@ -1,0 +1,21 @@
+---
+name: test-driven-development
+description: Synthetic fixture skill for test-driven-development
+disable-model-invocation: true
+---
+
+# test-driven-development
+
+测试 测试一下 跑测试 运行测试 单元测试 回归测试 验收测试 测试驱动开发 TDD 测试用例 覆盖率 test tests testing tdd vitest jest pytest playwright unit integration regression coverage assert assertion red-green behavior
+
+## Purpose
+
+This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile.
+
+## Workflow
+
+This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile.
+
+## Notes
+
+This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named test-driven-development. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile.

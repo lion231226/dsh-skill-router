@@ -63,10 +63,10 @@ async function check(name, fn) {
 }
 
 try {
-  await check('apply 注册 11 个工具 + pre-step 钩子', () => {
-    assert.equal(registered.size, 11)
+  await check('apply 注册 13 个工具 + pre-step 钩子', () => {
+    assert.equal(registered.size, 13)
     assert.equal(typeof hooks.get('agent/pre-step'), 'function')
-    for (const n of ['route_preview', 'skill_doctor', 'skill_sources', 'release_quarantine', 'rebuild_skill_index', 'load_skill', 'search_skills']) assert.ok(T(n), n)
+    for (const n of ['route_preview', 'skill_doctor', 'skill_sources', 'release_quarantine', 'skill_feedback', 'sync_skill_sources', 'rebuild_skill_index', 'load_skill', 'search_skills']) assert.ok(T(n), n)
   })
 
   await check('rebuild_skill_index：原子索引 + guard 拦截恶意技能 + 写入 sha256', async () => {
@@ -120,7 +120,7 @@ try {
     assert.equal(res.found, false)
     assert.match(res.text, /拒绝加载|SHA-256/)
     const doc = await T('skill_doctor').execute({}, { agent: { session: { header: { cwd: other } } } })
-    assert.match(doc.text, /dsh-skill-router 0\.4\.0/)
+    assert.match(doc.text, /dsh-skill-router 0\.5\.0/)
     assert.match(doc.text, /内容哈希过期 1 条（good-alpha…）/)
     assert.match(doc.text, /安全守卫: 启用；隔离区 1 项/)
   })
@@ -182,10 +182,10 @@ try {
     assert.match(doc.text, /content fixed|quarantine_release/)
   })
 
-  await check('dispose 释放 11 个工具和 pre-step 钩子', () => {
+  await check('dispose 释放 13 个工具、pre-step 与运行时护栏钩子', () => {
     dispose()
     disposeRan = true
-    assert.equal(disposed.length, 12)
+    assert.equal(disposed.length, 16)
     assert.ok(disposed.includes('hook:agent/pre-step'))
   })
 } finally {

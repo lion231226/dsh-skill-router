@@ -524,6 +524,110 @@ try {
     assert.equal(fs.readFileSync(path.join(home, '.dsh', 'skill-router', 'sources.json'), 'utf8'), before)
   })
 
+  // 6b. remoteSources（0.5.0 来源管理二阶段）：形状归一 + 有效 id 校验 + 托管根自动纳入
+  check('remoteSources 归一化：repo/url、ref 默认 HEAD、enabled、publicKey/requireSignature；无效 id 记录错误', () => {
+    const home = freshDir('remote-config-home')
+    writeSources(home, {
+      version: 1,
+      remoteSources: [
+        {
+          id: 'team', url: 'https://example.invalid/team.git', ref: 'v1.2.3', subdir: 'skills/',
+          trust: 'Trusted', enabled: true, publicKey: 'abc123', requireSignature: true,
+        },
+        { id: 'off', repo: 'https://example.invalid/off.git', enabled: false },
+        { id: 'bad id', repo: 'https://example.invalid/bad.git' },
+        { id: '..', repo: 'https://example.invalid/dotdot.git' },
+        { id: 'team', repo: 'https://example.invalid/dup.git' },
+        null,
+      ],
+    })
+    const cfg = loadSourcesConfig({ home })
+    assert.equal(cfg.ok, true)
+    assert.equal(cfg.remoteSources.length, 2)
+    assert.equal(cfg.remoteSources[0].id, 'team')
+    assert.equal(cfg.remoteSources[0].repo, 'https://example.invalid/team.git')
+    assert.equal(cfg.remoteSources[0].ref, 'v1.2.3')
+    assert.equal(cfg.remoteSources[0].subdir, 'skills/')
+    assert.equal(cfg.remoteSources[0].trust, 'trusted')
+    assert.equal(cfg.remoteSources[0].enabled, true)
+    assert.equal(cfg.remoteSources[0].publicKey, 'abc123')
+    assert.equal(cfg.remoteSources[0].requireSignature, true)
+    assert.equal(cfg.remoteSources[1].id, 'off')
+    assert.equal(cfg.remoteSources[1].ref, 'HEAD')
+    assert.equal(cfg.remoteSources[1].enabled, false)
+    assert.equal(cfg.remoteSources[1].trust, 'unknown')
+    assert.equal(cfg.remoteSources[1].requireSignature, false)
+    assert.equal(cfg.remoteSourceErrors.length, 4)
+    assert.ok(cfg.remoteSourceErrors.some(e => /invalid id/.test(e.error)))
+    assert.ok(cfg.remoteSourceErrors.some(e => /duplicate id/.test(e.error)))
+
+    // 对象映射形式也接受（id 取自键）
+    const mapped = loadSourcesConfig({ home, config: { remoteSources: { alpha: { repo: 'https://example.invalid/a.git' } } } })
+    assert.equal(mapped.remoteSources.length, 1)
+    assert.equal(mapped.remoteSources[0].id, 'alpha')
+    assert.equal(mapped.remoteSources[0].enabled, true)
+    // 缺失/坏 JSON 时 remoteSources 为空且不抛错
+    const empty = loadSourcesConfig({ home: freshDir('remote-bad-home') })
+    assert.deepEqual(empty.remoteSources, [])
+    assert.deepEqual(empty.remoteSourceErrors, [])
+  })
+
+  check('resolveUserRoots 自动纳入已安装托管根 sources/<id>：存在才纳入、去重、尊重 enabled/disabledRoots/旧 extraRoots', () => {
+    const home = freshDir('managed-roots-home')
+    // 先无配置、无目录：只有两个默认根（旧行为不变）
+    assert.deepEqual(resolveUserRoots(home).map(r => r.id), ['user-dsh', 'user-agents'])
+    // 手工放置一个已安装托管目录（无配置也要纳入）
+    const manualDir = path.join(home, '.dsh', 'skill-router', 'sources', 'manual')
+    addSkill(manualDir, 'manual-skill')
+    let roots = resolveUserRoots(home)
+    assert.deepEqual(roots.map(r => r.id), ['user-dsh', 'user-agents', 'source:manual'])
+    const manualRoot = roots.find(r => r.id === 'source:manual')
+    assert.equal(manualRoot.dir, manualDir)
+    assert.equal(manualRoot.kind, 'managed')
+    assert.equal(manualRoot.source, 'remote')
+    assert.equal(manualRoot.remoteId, 'manual')
+    assert.equal(manualRoot.exists, true)
+    assert.equal(manualRoot.scope, 'user')
+    // 配置声明但目录不存在的来源不纳入
+    writeSources(home, {
+      version: 1,
+      remoteSources: [
+        { id: 'team', repo: 'https://example.invalid/team.git' },
+        { id: 'off', repo: 'https://example.invalid/off.git', enabled: false },
+        { id: 'missing', repo: 'https://example.invalid/missing.git' },
+      ],
+      extraRoots: [{ id: 'team-alias', path: '~/.dsh/skill-router/sources/team' }],
+      disabledRoots: ['user-agents'],
+    })
+    fs.mkdirSync(path.join(home, '.dsh', 'skill-router', 'sources', 'team'), { recursive: true })
+    fs.mkdirSync(path.join(home, '.dsh', 'skill-router', 'sources', 'off'), { recursive: true })
+    addSkill(path.join(home, '.dsh', 'skill-router', 'sources', 'team'), 'team-skill')
+    addSkill(path.join(home, '.dsh', 'skill-router', 'sources', 'off'), 'off-skill')
+    roots = resolveUserRoots(home)
+    const ids = roots.map(r => r.id)
+    assert.ok(ids.includes('source:manual'))
+    assert.ok(!ids.includes('source:off'), 'enabled:false 的来源不应纳入')
+    assert.ok(!ids.includes('source:missing'), '目录不存在的来源不应纳入')
+    assert.ok(!ids.includes('user-agents'))
+    // extraRoots 指向同一目录时只保留先出现的（extra 别名），不重复
+    assert.equal(ids.filter(id => ['team-alias', 'source:team'].includes(id)).length, 1)
+    assert.equal(ids.includes('team-alias'), true)
+    const listed = listSources({ home, cwd: freshDir('managed-roots-cwd') })
+    assert.deepEqual(listed.remoteSources.map(r => r.id), ['team', 'off', 'missing'])
+    const teamRoot = listed.userRoots.find(r => r.id === 'team-alias' || r.id === 'source:team')
+    assert.equal(teamRoot.skillCount, 1)
+    // disabledRoots 可按 source:<id>、remote id 或路径禁用托管根
+    writeSources(home, { disabledRoots: ['source:manual', 'team'] })
+    roots = resolveUserRoots(home)
+    assert.ok(!roots.some(r => r.id === 'source:manual'))
+    assert.ok(!roots.some(r => r.id === 'source:team' || r.id === 'team-alias'))
+    writeSources(home, { disabledRoots: [path.join(home, '.dsh', 'skill-router', 'sources', 'manual')] })
+    assert.ok(!resolveUserRoots(home).some(r => r.id === 'source:manual'))
+    // config 对象重载也带 managed 根
+    const cfg = loadSourcesConfig({ home })
+    assert.ok(Array.isArray(cfg.remoteSources))
+  })
+
   // 7. 真实 upstreams.json（存在时只读校验；不存在则跳过）
   const realUpstreams = path.join(os.homedir(), '.dsh', 'skill-router', 'upstreams.json')
   let realDoc = null

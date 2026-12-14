@@ -21,6 +21,10 @@ import { createWatchdog } from './lib/watchdog.js'
 import { appendAudit, readAudit, createStats } from './lib/audit.js'
 import { resolveUserRoots, resolveProjectRoots, loadUpstreamAttribution, loadDisabledUpstreamNames, listSources } from './lib/sources.js'
 import { scanSkillDir, loadQuarantine, quarantineSkill, releaseSkill, verifySkillIntegrity, trustLevel } from './lib/guard.js'
+import { createRuntimeGuard, sessionIdOf } from './lib/runtime-guard.js'
+import { getBoosts, recordFeedback, feedbackSummary } from './lib/feedback.js'
+import { registerUiPanel } from './lib/ui-panel.js'
+import { planSourceSync, applySourceSync, rollbackSource, registerManagedSkillsProvider } from './lib/source-sync.js'
 
 const MAX_TEXT = 60000
 
@@ -79,7 +83,7 @@ function routingMessage(text) {
 
 export function apply(ctx, config = {}) {
   const disposers = []
-  const VERSION = '0.4.0'
+  const VERSION = '0.5.0'
   const home = path.resolve(config?.home ?? process.env.DSH_SKILL_ROUTER_HOME ?? os.homedir())
   const routerDir = path.join(home, '.dsh', 'skill-router')
   const indexPath = path.join(home, '.dsh', 'skills-INDEX.json')
@@ -120,6 +124,37 @@ export function apply(ctx, config = {}) {
   const readIndex = () => loadIndex({ indexJson: indexPath, indexMd: mdPath })
   const userRoots = () => resolveUserRoots(home, { configPath })
   const projectRootsFor = (cwd) => resolveProjectRoots(cwd, home, { configPath })
+  // 运行时护栏（0.5.0）：用真实 tools/pre-execute waterfall 在工具执行前评估；
+  // 只有当前会话加载过未信任技能（local/unknown）时才拦截高风险调用，可信/未加载会话不受影响。
+  let runtimeGuard = (config?.runtimeGuard === false || !guardEnabled)
+    ? null
+    : createRuntimeGuard({ home, policy: config?.runtimeGuardPolicy, audit: (event) => audit(event), logger: ctx.logger })
+  if (runtimeGuard && typeof ctx.on === 'function') {
+    try { disposers.push(runtimeGuard.install(ctx)) }
+    catch (error) { ctx.logger?.warn?.(`[dsh-skill-router] 运行时护栏安装失败（不影响工具与静态守卫）：${String(error)}`); runtimeGuard = null }
+  }
+  // 托管来源技能同时对 DSH 运行时技能目录可见（真实 ctx.skills.registerProvider 约定；无该服务时静默跳过）。
+  let managedSkillsProvider = null
+  try {
+    const attachManagedProvider = (service) => {
+      if (!service || typeof service.registerProvider !== 'function') return
+      managedSkillsProvider = registerManagedSkillsProvider(service, { home })
+      if (typeof managedSkillsProvider?.dispose === 'function') disposers.push(managedSkillsProvider.dispose)
+    }
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['skills'], (sctx) => {
+        try { attachManagedProvider(sctx?.skills ?? (typeof sctx?.get === 'function' ? sctx.get('skills') : null)) }
+        catch (error) { ctx.logger?.warn?.(`[dsh-skill-router] 运行时托管技能 provider 注册失败（不影响工具）：${String(error)}`) }
+      })
+    } else {
+      let skillsService = null
+      try { skillsService = ctx.skills ?? (typeof ctx.get === 'function' ? ctx.get('skills') : null) } catch { skillsService = null }
+      attachManagedProvider(skillsService)
+    }
+  } catch (error) { ctx.logger?.warn?.(`[dsh-skill-router] 运行时托管技能 provider 注册失败（不影响工具）：${String(error)}`) }
+  const feedbackBoosts = () => {
+    try { return getBoosts({ home }) } catch { return new Map() }
+  }
   const quarantinedSet = () => new Set(Object.values(loadQuarantine(quarantinePath).items ?? {}).map(it => String(it.name ?? '').toLowerCase()))
   const saveScanCache = () => {
     try {
@@ -180,7 +215,7 @@ export function apply(ctx, config = {}) {
     const qSig = [...qForCache].sort().join('\u0000')
     const projectCacheKey = `${cwd}|${includeQuarantined ? 'all' : 'visible'}`
     const cachedProject = projectEntriesCache.get(projectCacheKey)
-    if (cachedProject && cachedProject.base === base && cachedProject.qSig === qSig && cachedProject.projectSig === projectSig && Date.now() - cachedProject.at < 2500) {
+    if (cachedProject && cachedProject.base === base && cachedProject.qSig === qSig && cachedProject.projectSig === projectSig && Date.now() - cachedProject.at < 30000) {
       return cachedProject.arr
     }
     const extra = projectRoots.length ? scanSkills(projectRoots).filter(s => !s.invalid) : []
@@ -287,7 +322,7 @@ export function apply(ctx, config = {}) {
     output: OUTPUT_TEXT,
     async execute(args, exec) {
       const entries = entriesFor(cwdOf(exec))
-      const hits = searchEntries(entries, args?.query ?? '', args?.limit ?? 8)
+      const hits = searchEntries(entries, args?.query ?? '', args?.limit ?? 8, { boosts: feedbackBoosts() })
       const out = formatResults(String(args?.query ?? ''), hits, entries.length)
       return { text: out.length > MAX_TEXT ? out.slice(0, MAX_TEXT) : out }
     },
@@ -365,6 +400,9 @@ export function apply(ctx, config = {}) {
           return { found: false, text: `⛔ 安全守卫拒绝加载「${name}」：${integrity.reason}\n如果技能是你刚更新过的，请先调用 rebuild_skill_index 重建并重新校验；如果是外部改动且来源不明，请先审查内容。` }
         }
         const level = trustLevel(entry ?? { name, path: res.path })
+        if (runtimeGuard) {
+          runtimeGuard.noteSkillLoaded(sessionIdOf(exec), { name, trustLevel: level, sha256: integrity.actual ?? null })
+        }
         const label = { trusted: '可信', 'known-source': '已知上游来源（已锁 commit）', local: '本地/项目来源', unknown: '未知' }[level] ?? level
         const shaLine = integrity.actual ? `sha256:${integrity.actual.slice(0, 16)}…（已校验）` : (guardEnabled ? '未校验内容哈希' : '校验已关闭')
         const header = `# 技能 ${args?.name}\n来源: ${res.path}\n资源目录: ${path.dirname(res.path)}\n安全: ${label} · ${shaLine}\n\n` +
@@ -516,7 +554,7 @@ export function apply(ctx, config = {}) {
       const task = String(args?.task ?? '')
       const entries = entriesFor(cwdOf(exec))
       const limit = Number.isFinite(args?.limit) ? Math.max(1, Math.min(6, args.limit)) : routeOptions.max
-      const hits = routeTask(entries, task, { ...routeOptions, max: limit })
+      const hits = routeTask(entries, task, { ...routeOptions, max: limit, boosts: feedbackBoosts() })
       const clarification = clarificationFor(task)
       const card = (hits.length || clarification?.needed)
         ? renderRoutingCard(entries.length, hits, { clarification })
@@ -566,6 +604,8 @@ export function apply(ctx, config = {}) {
       const flagged = idx.entries.filter(e => e.quarantined === true).length
       const wd = watchdog?.snapshot?.() ?? null
       const st = stats.snapshot()
+      const fb = feedbackSummary({ home })
+      const rg = runtimeGuard?.snapshot?.() ?? null
       let auditTail = []
       try { auditTail = readAudit({ file: auditFile, limit: 6 }).slice(-6) } catch { auditTail = [] }
       const lines = [
@@ -576,9 +616,11 @@ export function apply(ctx, config = {}) {
         `漂移: 索引中但磁盘缺失 ${missing.length} 条${missing.length ? `（${missing.slice(0, 6).join('、')}…）` : ''}；内容哈希过期 ${stale.length} 条${stale.length ? `（${stale.slice(0, 6).join('、')}…）` : ''}；磁盘已归档但索引漏收 ${unindexedArchived.length} 条${unindexedArchived.length ? `（${unindexedArchived.slice(0, 6).join('、')}…）` : ''}`,
         ...(unhashed ? [`旧索引: ${unhashed} 条缺少 sha256，load_skill 会 fail-closed 拒绝；请调用 rebuild_skill_index 升级到 schemaVersion 2。`] : []),
         `安全守卫: ${guardEnabled ? '启用' : '关闭'}；隔离区 ${qItems.length} 项${qItems.length ? `（${qItems.slice(0, 5).map(it => `${it.name} risk=${it.riskScore ?? '?'}`).join('；')}）` : ''}${flagged !== qItems.length ? ` ⚠ 与索引隔离标记 ${flagged} 条不一致：请用 release_quarantine / rebuild_skill_index 收敛（load_skill 仍按 fail-closed 处理标记项）` : ''}`,
+        `运行时护栏: ${rg ? `${rg.hook?.installed ? '已安装' : '未安装'} · hook=${rg.hook?.event ?? '—'} · 策略 action=${rg.policy?.action ?? '—'} · 会话 ${rg.sessionCount} · 已追踪技能 ${rg.loadedSkillCount} · 触发 ${rg.stats?.triggered ?? 0}（ask ${rg.stats?.asks ?? 0} / deny ${rg.stats?.denies ?? 0} / superseded ${rg.stats?.superseded ?? 0}）` : '未启用（config.runtimeGuard=false 或静态守卫关闭）'}`,
         `上次扫描: ${lastSweep ? `${lastSweep.at} · scanned=${lastSweep.scanned} allow=${lastSweep.allow} warn=${lastSweep.warn} block=${lastSweep.blocked}${Object.keys(lastSweep.findingsByRule ?? {}).length ? ' · 规则 ' + Object.entries(lastSweep.findingsByRule).slice(0, 6).map(([k, v]) => `${k}×${v}`).join(', ') : ''}` : '本进程尚未执行全量扫描（rebuild_skill_index 时执行）'}`,
         `Watchdog: ${wd ? `${wd.running ? '运行中' : '未运行'} · interval=${wd.intervalMs}ms · debounce=${wd.debounceMs}ms · watchers=${wd.watcherCount} · checks=${wd.checkCount} drift=${wd.driftCount} rebuilds=${wd.rebuildCount} failures=${wd.rebuildFailures}${wd.degraded ? ' · DEGRADED' : ''}${wd.lastError ? ` · lastError=${wd.lastError}` : ''}${wd.lastGoodAvailable ? ' · last-good 可用' : ''}` : '未启用或未初始化'}`,
         `运行统计: turns=${st.byKind?.route ?? 0} · rebuilds=${st.byKind?.rebuild ?? 0} · loads=${st.byKind?.load ?? 0} · errors=${st.errors} · lastRoute=${st.last?.route?.at ?? '—'}`,
+        `检索反馈: 共 ${fb.total} 条（有用 ${fb.helpful} / 无用 ${fb.notHelpful}）；当前有排序微调的技能 ${fb.boostedSkills} 个；${fb.total ? `最近：${fb.recent.slice(0, 3).map(r => `${r.skill} ${r.helpful ? '+' : '−'}`).join('、')}` : '尚无反馈'}`,
         `平均耗时: ${Object.entries(st.durations ?? {}).map(([k, d]) => `${k} ${d.avgMs}ms (n=${d.count}, max=${d.maxMs})`).join(' · ') || '暂无'}`,
         auditTail.length ? '最近审计:' : '最近审计: （无）',
         ...auditTail.map(e => `- ${e.ts ?? '?'} ${e.event ?? e.kind ?? 'event'}${e.name ? ` ${e.name}` : ''}${e.source ? ` source=${e.source}` : ''}${e.code ? ` code=${e.code}` : ''}${e.ms !== undefined ? ` ${e.ms}ms` : ''}${e.indexed !== undefined ? ` indexed=${e.indexed} blocked=${e.blocked ?? 0} warned=${e.warned ?? 0}` : ''}`),
@@ -616,7 +658,91 @@ export function apply(ctx, config = {}) {
     },
   })))
 
-  // ── 11. 隔离释放（维护者审查/修复内容后显式释放，并重建索引）──────────────────
+  // ── 11. 远程来源同步（plan → 人工确认 commit → apply；可回滚）─────────────────
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'sync_skill_sources',
+    description:
+      '管理 sources.json 中声明的远程 Git 技能来源：action="plan"（默认）安全克隆到暂存区并给出 commit/diff/静态扫描/签名检查；action="apply" 必须带 id 与 confirm_commit（完整 40 位，等于 plan 的 commit），先校验扫描（任何 block 拒绝）与可选 Ed25519 清单签名，再备份旧版本并原子切换托管根、写 sources-state.json、审计并重建索引；action="rollback" 带 id 恢复上一备份。不会自动联网更新其它来源。',
+    parameters: {
+      action: { type: 'string', description: 'plan（默认，只暂存不改安装）| apply（确认后原子安装）| rollback（恢复上一备份）。' },
+      id: { type: 'string', description: 'sources.json remoteSources 中的来源 id（apply/rollback 必填；只有一个启用来源时 plan 可省略）。' },
+      confirm_commit: { type: 'string', description: 'apply 时必填：必须等于最近一次 plan 返回的完整 commit。' },
+    },
+    output: OUTPUT_TEXT,
+    async execute(args) {
+      const action = String(args?.action ?? 'plan').trim().toLowerCase() || 'plan'
+      const id = typeof args?.id === 'string' && args.id.trim() ? args.id.trim() : undefined
+      const failText = r => `来源同步失败（${r?.code ?? 'UNKNOWN'}）：${r?.error ?? r?.message ?? '未知错误'}${r?.id ? ` · id=${r.id}` : ''}`
+      try {
+        if (action === 'plan') {
+          const r = planSourceSync({ home, ...(id ? { id } : {}) })
+          if (!r.ok) return { text: failText(r) }
+          const counts = r.diff?.counts ?? {}
+          const issues = r.issues ?? []
+          return { text: [
+            `来源同步计划（${r.id} @ ${r.commit}，上一版本 ${r.previousCommit ?? '未安装'}）`,
+            `来源: ${r.repo} · ref=${r.ref} · subdir=${r.subdir ?? '.'} · trust=${r.trust ?? 'community'}；暂存目录 ${r.stagingDir}`,
+            `技能变更: 新增 ${counts.added ?? r.diff?.added?.length ?? 0} · 删除 ${counts.removed ?? r.diff?.removed?.length ?? 0} · 变更 ${counts.changed ?? r.diff?.changed?.length ?? 0} · 不变 ${counts.unchanged ?? r.diff?.unchanged?.length ?? 0}；扫描 total=${r.scan?.total ?? 0} allow=${r.scan?.allow ?? 0} warn=${r.scan?.warn ?? 0} block=${r.scan?.block ?? 0}`,
+            ...(issues.length ? [`阻断问题: ${issues.map(i => `${i.code}: ${i.message ?? ''}`).join('；')}`] : ['阻断问题: 无']),
+            ...(r.warn?.length ? [`警告技能: ${r.warn.slice(0, 12).map(w => w.name ?? w.dirName).join('、')}${r.warn.length > 12 ? '…' : ''}`] : []),
+            ...(r.warnings?.length ? [`提示: ${r.warnings.slice(0, 6).map(w => typeof w === 'string' ? w : `${w.code ?? ''} ${w.message ?? ''}`).join('；')}`] : []),
+            r.applicable ? `下一步：若确认接受此 commit，调用 sync_skill_sources({action:"apply", id:"${r.id}", confirm_commit:"${r.commit}"})。` : '当前计划不可应用（请先解决阻断问题，旧安装不会被修改）。',
+          ].join('\n') }
+        }
+        if (action === 'apply') {
+          if (!id) return { text: '来源同步失败（ID_REQUIRED）：apply 必须指定 sources.json 中的来源 id。' }
+          const r = applySourceSync({ home, id, confirmCommit: args?.confirm_commit })
+          if (!r.ok) return { text: failText(r) + (r.blocked?.length ? `\n被拦截技能: ${r.blocked.map(b => b.name ?? b.dirName).join('、')}` : '') }
+          audit({ event: 'source_sync', action: 'apply', id: r.id, commit: r.commit, previousCommit: r.previousCommit ?? null, skills: r.stats?.skills ?? r.skills?.length ?? 0, warn: r.stats?.warn ?? 0 })
+          try { managedSkillsProvider?.invalidate?.() } catch { /* ignore */ }
+          let rebuiltText = '索引尚未重建（可调用 rebuild_skill_index）。'
+          try {
+            const rebuilt = rebuildIndexInternal({ onlyArchived: true, reason: 'sync_source' })
+            rebuiltText = `索引已重建：收录 ${rebuilt.indexed} 条（新增来源技能已可见）；隔离 ${rebuilt.quarantined} 项。`
+          } catch (error) { rebuiltText = `来源已安装，但索引重建失败：${String(error?.message ?? error)}；请手动调用 rebuild_skill_index。` }
+          return { text: `来源已应用：${r.id} @ ${r.commit}（上一版本 ${r.previousCommit ?? '无'}）。\n技能 ${r.stats?.skills ?? r.skills?.length ?? 0} 个；扫描 allow=${r.stats?.allow ?? 0} warn=${r.stats?.warn ?? 0}；新增 ${r.stats?.added ?? 0} 删除 ${r.stats?.removed ?? 0} 变更 ${r.stats?.changed ?? 0}；备份 ${r.backup?.dir ?? '无'}。\n${rebuiltText}` }
+        }
+        if (action === 'rollback') {
+          if (!id) return { text: '来源同步失败（ID_REQUIRED）：rollback 必须指定来源 id。' }
+          const r = rollbackSource({ home, id })
+          if (!r.ok) return { text: failText(r) }
+          audit({ event: 'source_sync', action: 'rollback', id: r.id, commit: r.restoredCommit ?? null, previousCommit: r.fromCommit ?? null })
+          try { managedSkillsProvider?.invalidate?.() } catch { /* ignore */ }
+          let rebuiltText = ''
+          try { const rebuilt = rebuildIndexInternal({ onlyArchived: true, reason: 'sync_rollback' }); rebuiltText = `索引已重建：收录 ${rebuilt.indexed} 条。` } catch (error) { rebuiltText = `回滚完成但索引重建失败：${String(error?.message ?? error)}` }
+          return { text: `来源已回滚：${r.id} 回到 ${r.restoredCommit ?? '上一版本'}（从 ${r.fromCommit ?? '当前版本'}）。\n${rebuiltText}` }
+        }
+        return { text: `不支持的 action "${action}"；请用 plan / apply / rollback。` }
+      } catch (error) {
+        return { text: `来源同步异常：${String(error?.message ?? error)}` }
+      }
+    },
+  })))
+
+  // ── 12. 检索反馈（本地闭环，温和影响后续排序）──────────────────────────────
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'skill_feedback',
+    description:
+      '记录一次技能使用后的本地反馈：helpful=true（有用）或 false（无用/不相关），可附简短原因。反馈只保存在本机 ~/.dsh/skill-router/feedback.json，按技能最近 20 条有界计算排序微调（约 ±15% 以内），不会上传任何网络；可用 skill_doctor 查看摘要。',
+    parameters: {
+      skill: { type: 'string', required: true, description: '被评价的技能名（与 load_skill 使用的名字一致）。' },
+      helpful: { type: 'boolean', required: true, description: 'true=这次技能确实有帮助；false=没用或不相关。' },
+      reason: { type: 'string', description: '可选：简短原因（最长 500 字符）。' },
+    },
+    output: OUTPUT_TEXT,
+    async execute(args, exec) {
+      try {
+        const res = recordFeedback({ skill: args?.skill, helpful: args?.helpful, reason: args?.reason, sessionId: sessionIdOf(exec) }, { home })
+        audit({ event: 'skill_feedback', skill: res.skill.skill, helpful: args?.helpful === true, boost: res.boost, total: res.total })
+        const b = res.boost
+        return { text: `已记录反馈：${res.skill.skill} · ${args?.helpful ? '有帮助' : '无帮助'}。该技能反馈 ${res.skill.total} 条，当前排序微调 ${b >= 0 ? '+' : ''}${b.toFixed(2)}（本地文件 ${res.path}）。` }
+      } catch (error) {
+        return { text: `记录反馈失败：${String(error?.message ?? error)}。请确认技能名与 helpful 布尔值合法。` }
+      }
+    },
+  })))
+
+  // ── 12. 隔离释放（维护者审查/修复内容后显式释放，并重建索引）──────────────────
   disposers.push(ctx.tools.register(defineTool({
     name: 'release_quarantine',
     description:
@@ -659,7 +785,7 @@ export function apply(ctx, config = {}) {
         const cwd = payload?.agent?.session?.header?.cwd ?? payload?.session?.header?.cwd ?? process.cwd()
         const entries = entriesFor(cwd)
         if (!entries.length) return decision
-        const hits = routeTask(entries, task, routeOptions)
+      const hits = routeTask(entries, task, { ...routeOptions, boosts: feedbackBoosts() })
         const clarification = clarificationFor(task)
         const ms = Date.now() - started
         if (!hits.length && !clarification?.needed) {
@@ -715,6 +841,29 @@ export function apply(ctx, config = {}) {
     }
   } catch (error) {
     ctx.logger?.warn?.(`[dsh-skill-router] 索引自检失败：${String(error)}`)
+  }
+
+  // 设置页「技能路由」健康面板（仅 web 宿主生效；headless/CLI 静默降级不阻塞插件）
+  try {
+    const disposeUi = registerUiPanel(ctx, {
+      home, version: VERSION, audit, readIndex,
+      diskSkills: () => scanSkills(userRoots()).filter(s => !s.invalid),
+      userRoots, projectRootsFor: (cwd) => projectRootsFor(cwd),
+      readQuarantine: () => loadQuarantine(quarantinePath),
+      releaseSkill: (name, info) => releaseSkill(name, info, quarantinePath),
+      rebuildIndex: (opts) => rebuildIndexInternal(opts ?? { onlyArchived: true, reason: 'ui-release' }),
+      readAuditEvents: (opts = {}) => readAudit({ file: auditFile, limit: opts.limit ?? 20, includeRotated: opts.includeRotated === true }),
+      feedbackSummary: () => feedbackSummary({ home }),
+      getLastSweep: () => lastSweep,
+      getWatchdog: () => watchdog?.snapshot?.() ?? null,
+      getStats: () => stats.snapshot(),
+      guardEnabled,
+      sources: (cwd) => listSources({ home, cwd }),
+      getRuntimeGuard: () => runtimeGuard?.snapshot?.() ?? null,
+    })
+    if (typeof disposeUi === 'function') disposers.push(disposeUi)
+  } catch (error) {
+    ctx.logger?.warn?.(`[dsh-skill-router] 设置页路由挂载失败（不影响工具与路由）：${String(error)}`)
   }
 
   return () => {

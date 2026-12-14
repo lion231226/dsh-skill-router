@@ -1,0 +1,21 @@
+---
+name: plugin-health-diagnostics
+description: Synthetic fixture skill for plugin-health-diagnostics
+disable-model-invocation: true
+---
+
+# plugin-health-diagnostics
+
+检查插件是否正常、插件健康体检、诊断插件加载、测试插件功能、路由卡、索引同步、skill router plugin health diagnostics check test route card index
+
+## Purpose
+
+This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile.
+
+## Workflow
+
+This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile.
+
+## Notes
+
+This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile. This synthetic fixture skill is named plugin-health-diagnostics. It exists only so automated tests can run without any real installed skills. Read the project context, follow the documented steps in order, record observations, and summarize the result for the user. Do not install this synthetic fixture into a real user profile.

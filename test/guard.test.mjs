@@ -10,6 +10,8 @@ import {
   verifySkillIntegrity, scanToolCall,
   sha256Text, trustLevel, describeTrust, SEVERITY_WEIGHT, BLOCK_THRESHOLD, DEFAULT_QUARANTINE_PATH,
 } from '../lib/guard.js'
+import { generateFixture, FIXTURE_MARKER, FIXTURE_MIN_ENTRIES } from '../tools/make-fixture.mjs'
+import { EVAL_DATASET } from '../tools/eval-routing.mjs'
 
 const results = []
 function check(name, fn) {
@@ -447,11 +449,37 @@ check('trustLevel / describeTrust 分级', () => {
   assert.equal(info.pinned, true)
 })
 
-// ── 6. 真实语料只读校准 ───────────────────────────────────────────────────────
-check('真实语料只读校准：~/.dsh/skills + ~/.agents/skills 全量扫描 block=0（若存在）', () => {
-  const home = os.homedir()
-  const roots = [path.join(home, '.dsh', 'skills'), path.join(home, '.agents', 'skills')].filter(r => { try { return fs.statSync(r).isDirectory() } catch { return false } })
-  if (!roots.length) { console.log('（本机无真实技能根，跳过真实语料校准）'); return }
+// ── 6. 语料只读校准（真实语料优先；无真实技能根或要求 fixture 时用合成语料）────────────
+// 默认本机存在真实 ~/.dsh/skills 或 ~/.agents/skills 时继续校准真实语料；否则（或
+// DSH_SKILL_ROUTER_FIXTURE=1 时）生成合成 HOME 并校准其 ~/.dsh/skills，断言全部 allow/block=0，
+// 不因空环境静默跳过。合成夹具只写入本测试自建的临时目录，不触碰真实 HOME。
+const forceFixture = process.env.DSH_SKILL_ROUTER_FIXTURE === '1'
+const realHome = os.homedir()
+const realRoots = [path.join(realHome, '.dsh', 'skills'), path.join(realHome, '.agents', 'skills')]
+  .filter(r => { try { return fs.statSync(r).isDirectory() } catch { return false } })
+const calibration = (() => {
+  if (!forceFixture && realRoots.length) return { mode: 'real', roots: realRoots }
+  const fixtureHome = path.join(tmpRoot, 'hermetic-home')
+  const info = generateFixture({ outDir: fixtureHome, dataset: EVAL_DATASET })
+  return {
+    mode: 'fixture',
+    fixtureHome,
+    info,
+    roots: [path.join(fixtureHome, '.dsh', 'skills')],
+  }
+})()
+console.log(`guard calibration mode: ${calibration.mode}`)
+
+check('语料只读校准：真实 ~/.dsh/skills + ~/.agents/skills 或合成 fixture 全量扫描 block=0', () => {
+  const roots = calibration.roots
+  if (!roots.length) { assert.fail('没有可校准的技能根（真实语料与合成 fixture 均为空）') }
+  const fixtureMode = calibration.mode === 'fixture'
+  if (fixtureMode) {
+    assert.ok(fs.existsSync(path.join(calibration.fixtureHome, FIXTURE_MARKER)), '合成 HOME 缺少 fixture 标记')
+    assert.equal(fs.realpathSync(roots[0]), fs.realpathSync(path.join(calibration.fixtureHome, '.dsh', 'skills')))
+    assert.ok(calibration.info.entries >= FIXTURE_MIN_ENTRIES, `合成索引条目 ${calibration.info.entries} < ${FIXTURE_MIN_ENTRIES}`)
+    assert.ok(roots.every(r => r.startsWith(tmpRoot)), '合成技能根必须位于本测试临时目录内')
+  }
   const stats = { total: 0, allow: 0, warn: 0, block: 0, byRoot: {}, warnIds: {}, blocks: [], truncated: [] }
   for (const root of roots) {
     const tag = path.basename(path.dirname(root))
@@ -468,9 +496,15 @@ check('真实语料只读校准：~/.dsh/skills + ~/.agents/skills 全量扫描 
       if (r.truncated) stats.truncated.push(entry.name)
     }
   }
-  console.log('  真实语料校准：', JSON.stringify({ total: stats.total, allow: stats.allow, warn: stats.warn, block: stats.block, byRoot: stats.byRoot, warnFindings: stats.warnIds, truncated: stats.truncated }))
-  assert.equal(stats.block, 0, `真实技能被误封：${JSON.stringify(stats.blocks.slice(0, 5))}`)
+  console.log(`  语料校准（${fixtureMode ? '合成 fixture / hermetic' : '真实语料'}）：`, JSON.stringify({ total: stats.total, allow: stats.allow, warn: stats.warn, block: stats.block, byRoot: stats.byRoot, warnFindings: stats.warnIds, truncated: stats.truncated }))
+  assert.equal(stats.block, 0, `${fixtureMode ? '合成技能' : '真实技能'}被误封：${JSON.stringify(stats.blocks.slice(0, 5))}`)
   assert.ok(stats.total > 0)
+  if (fixtureMode) {
+    assert.equal(stats.warn, 0, `合成的良性夹具技能不应产生 warn：${JSON.stringify(stats.warnIds)}`)
+    assert.equal(stats.allow, stats.total, `合成技能应全部 allow（allow=${stats.allow}, total=${stats.total}）`)
+    assert.ok(stats.total >= calibration.info.coreSkills.length, `扫描目录数 ${stats.total} 少于合成核心技能数 ${calibration.info.coreSkills.length}`)
+    assert.equal(stats.truncated.length, 0, `合成夹具不应被截断：${stats.truncated.join(', ')}`)
+  }
 })
 
 check('测试全程未创建/修改真实隔离文件（所有隔离测试使用临时目录）', () => {

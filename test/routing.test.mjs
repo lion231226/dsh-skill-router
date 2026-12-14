@@ -2,7 +2,7 @@
 // 用小型夹具索引，不依赖本机真实索引内容。
 import assert from 'node:assert/strict'
 import { analyzeQuery, searchEntries } from '../lib/search.js'
-import { routeTask, extractUserTask, cleanTaskText, renderRoutingCard, clarificationFor } from '../lib/router.js'
+import { routeTask, extractUserTask, cleanTaskText, renderRoutingCard, clarificationFor, isRouterMetaTask } from '../lib/router.js'
 
 const fixture = [
   {
@@ -187,6 +187,118 @@ check('routeTask 返回形态不变：仍为带 name/score/matchedConcepts 的�
       assert.equal(typeof h.desc, 'string')
     }
   }
+})
+
+// ── 0.5.0：反馈 boosts 与元对话/元噪声过滤 ─────────────────────────────────────────────
+const pairedFixture = [
+  {
+    name: 'alpha-writer', family: 'test',
+    desc: 'write clear release notes and project changelog', headings: ['release notes'],
+    excerpt: 'write release notes for a release',
+  },
+  {
+    name: 'beta-writer', family: 'test',
+    desc: 'write clear release notes and project changelog', headings: ['release notes'],
+    excerpt: 'write release notes for a release',
+  },
+  {
+    name: 'gamma-unrelated', family: 'test',
+    desc: 'invoice accounting payroll ledger', headings: ['payroll'],
+    excerpt: 'accounting ledger for payroll',
+  },
+]
+
+const rankedBugFixture = [
+  { name: 'bug-hunter', desc: 'debug and diagnose hard bugs, find root cause, fix broken code, troubleshoot crash errors', headings: ['debug bug root cause'], excerpt: 'debug root cause' },
+  { name: 'bug-heavy', desc: 'debug and diagnose hard bugs, find root cause, fix broken code, troubleshoot crash errors', headings: ['debug bug root cause'], excerpt: 'debug root cause' },
+  { name: 'bug-weak', desc: 'debug helper for simple errors, bug fix notes', headings: ['debug'], excerpt: 'bug errors fix' },
+]
+
+check('routeTask options.boosts：只重排已过门槛候选（排序可变化、截断取 boosted 分），旧调用不变', () => {
+  const query = 'write clear release notes changelog'
+  const base = routeTask(pairedFixture, query, { minScore: 0.1, relativeCutoff: 0.1, max: 3 })
+  assert.deepEqual(base.map(h => h.name), ['alpha-writer', 'beta-writer'])
+  assert.equal('baseScore' in base[0], false)
+  const withObj = routeTask(pairedFixture, query, { minScore: 0.1, relativeCutoff: 0.1, max: 3, boosts: { 'beta-writer': 0.15 } })
+  const withMap = routeTask(pairedFixture, query, { minScore: 0.1, relativeCutoff: 0.1, max: 3, boosts: new Map([['beta-writer', 0.15]]) })
+  assert.deepEqual(withObj.map(h => h.name), ['beta-writer', 'alpha-writer'], '正反馈应让同分候选排前')
+  assert.deepEqual(withMap.map(h => h.name), withObj.map(h => h.name))
+  assert.equal(withObj[0].boost, 0.15)
+  assert.equal(withObj[0].baseScore, base.find(h => h.name === 'beta-writer').score)
+  assert.ok(withObj[0].score > base.find(h => h.name === 'beta-writer').score)
+  assert.equal(withObj[1].baseScore, undefined, '未命中 boost 的候选不带解释字段')
+  // max=1：截断发生在 boost 重排之后，取到被提升的 beta；旧无 boost 仍取 alpha
+  assert.equal(routeTask(pairedFixture, query, { minScore: 0.1, max: 1 }).at(0).name, 'alpha-writer')
+  assert.equal(routeTask(pairedFixture, query, { minScore: 0.1, max: 1, boosts: { 'beta-writer': 0.15 } }).at(0).name, 'beta-writer')
+  // 空 boosts/无 boosts 与旧行为一致（同对象形态）
+  const withEmpty = routeTask(pairedFixture, query, { minScore: 0.1, relativeCutoff: 0.1, max: 3, boosts: {} })
+  assert.deepEqual(withEmpty, base)
+  // 负数/超大系数被 clamp，不会把候选挤出（成员不变，仅可能换序）
+  const clamped = routeTask(pairedFixture, query, { minScore: 0.1, relativeCutoff: 0.1, max: 3, boosts: { 'beta-writer': 999, 'alpha-writer': -999 } })
+  assert.deepEqual(new Set(clamped.map(h => h.name)), new Set(base.map(h => h.name)))
+  assert.equal(clamped.find(h => h.name === 'beta-writer').boost, 0.15)
+  assert.equal(clamped.find(h => h.name === 'alpha-writer').boost, -0.15)
+})
+
+check('routeTask options.boosts：不创造低于 minScore 的新候选，负反馈不误杀明显相关的高分候选', () => {
+  const query = 'debug hard bug root cause'
+  // bug-weak 基础分约 0.86：低于 minScore=0.9；若先乘 1.15 会变成约 0.99 越过门槛——必须仍被排除
+  const basePool = routeTask(rankedBugFixture, query, { minScore: 0.1, relativeCutoff: 0.1, max: 6 })
+  const weak = basePool.find(h => h.name === 'bug-weak')
+  assert.ok(weak && weak.score < 0.9 && weak.score * 1.15 >= 0.9, `夹具分数不满足测试前提: ${weak?.score}`)
+  const boosted = routeTask(rankedBugFixture, query, { minScore: 0.9, relativeCutoff: 0.1, max: 6, boosts: { 'bug-weak': 0.15 } })
+  assert.ok(!boosted.some(h => h.name === 'bug-weak'), `低于门槛的候选不应因正 boost 凭空出现: ${boosted.map(h => h.name).join(',')}`)
+  assert.deepEqual(boosted.map(h => h.name).sort(), ['bug-heavy', 'bug-hunter'])
+  // 负反馈：bug-hunter/bug-heavy 被降 15% 后仍远高于 bug-weak，且不被移出候选集
+  const negative = routeTask(rankedBugFixture, query, {
+    minScore: 0.1, relativeCutoff: 0.1, max: 3,
+    boosts: { 'bug-hunter': -0.15, 'bug-heavy': -0.15, 'bug-weak': 0.15 },
+  })
+  assert.ok(negative.some(h => h.name === 'bug-hunter'), '明显相关的高分候选不能被负反馈误杀')
+  assert.ok(negative[0].name === 'bug-hunter' || negative[0].name === 'bug-heavy', `高分候选仍应领先，实际首位 ${negative[0]?.name}`)
+  const top = negative.find(h => h.name === 'bug-hunter')
+  assert.ok(top.score > 0 && top.score > weak.score)
+  assert.equal(top.baseScore, basePool.find(h => h.name === 'bug-hunter').score)
+  // 整句候选集合的成员只取决于基础分：正/负 boost 不会增减成员（仅同分排序可能变化）
+  const noBoost = routeTask(rankedBugFixture, query, { minScore: 0.1, relativeCutoff: 0.1, max: 6 })
+  const withBoosts = routeTask(rankedBugFixture, query, { minScore: 0.1, relativeCutoff: 0.1, max: 6, boosts: { 'bug-weak': 0.15, 'bug-hunter': -0.15 } })
+  assert.deepEqual(new Set(withBoosts.map(h => h.name)), new Set(noBoost.map(h => h.name)))
+  // 真实 fixture：负反馈不会让唯一命中被丢弃
+  const unique = routeTask(fixture, '这个功能老出 bug，帮我查一下根因', { minScore: 0.1, boosts: { 'diagnosing-bugs': -0.15 } })
+  assert.equal(unique.length, 1)
+  assert.equal(unique[0].name, 'diagnosing-bugs')
+  assert.ok(unique[0].score > 0)
+})
+
+check('isRouterMetaTask / cleanTaskText / routeTask / clarificationFor：元对话噪声静默跳过，真实任务不误伤', () => {
+  const meta = [
+    '看看路由卡有没有出现', '测试一下技能路由', '检查一下这个插件正常吗',
+    '路由卡出来了吗', '自动路由刚才触发了吗', '看看技能路由的日志',
+    '为什么又注入了路由卡', '把技能路由关掉', 'skill router 现在正常吗',
+    '帮我测试一下 skill-router', '看一下 dsh-skill-router 的状态', '这个路由插件加载了吗',
+    '检查一下插件有没有生效', '看看刚才那条路由提示', '路由卡是不是又乱触发了',
+    '自动路由刚才注入什么了', 'dsh-skill-router 是什么插件',
+  ]
+  for (const q of meta) {
+    assert.equal(isRouterMetaTask(q), true, `${q} 应识别为元对话`)
+    assert.equal(cleanTaskText(q), '', `${q} cleanTaskText 应返回空串`)
+    assert.equal(clarificationFor(q), null, `${q} 不应要求澄清`)
+    const hits = routeTask(fixture, q, { minScore: 0.1 })
+    assert.equal(hits.length, 0, `${q} 不应注入候选: ${hits.map(h => h.name).join(',')}`)
+  }
+  const genuine = [
+    '帮我开发一个 DSH 插件', '给这个插件写个测试', '帮我给技能路由写个单元测试',
+    '优化一下技能路由的召回效果', '技能路由怎么优化召回', '帮我设计一个 DSH 插件架构',
+    '测试一下这个插件功能', '帮我排查这个诡异的线上 bug', '用 TDD 做一个新功能', '优化一下',
+  ]
+  for (const q of genuine) {
+    assert.equal(isRouterMetaTask(q), false, `${q} 不应被误判为元对话`)
+    assert.notEqual(cleanTaskText(q), '', `${q} 不应被清空`)
+  }
+  // 真实任务仍正常进入路由/澄清
+  assert.equal(routeTask(fixture, '给这个插件写个测试', { minScore: 0.1 }).length > 0, true)
+  assert.equal(clarificationFor('测试一下')?.needed, true)
+  assert.equal(clarificationFor('测试一下技能路由'), null)
 })
 
 const failed = results.filter(r => !r.ok)
