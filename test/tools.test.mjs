@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { buildIndex, parseSkillFrontmatter, classifyFamily } from '../lib/indexer.js'
 import { archiveSkills, restoreSkills, promoteSkill, demoteSkill, readLedger, backfillFromManifest } from '../lib/manage.js'
 
@@ -160,6 +161,40 @@ check('backfill 从 manifest 回填账本后可以 restore', () => {
   const second = backfillFromManifest(manifestPath, { home, ledgerPath })
   assert.equal(second.added, 0)
   assert.ok(second.already >= 1, '重复回填应识别为已存在')
+})
+
+// 7. 0.4.0 索引字段：sha256/mtimeMs/size、排除隔离项、upstreams 覆盖旧 sidecar
+check('0.4.0 rebuild 写入 sha256/mtimeMs/size，排除项被过滤，归因覆盖生效', () => {
+  archiveSkills('beta-skill', { roots: [userRoot, agentsRoot], ledgerPath })
+  const doc0 = rebuild()
+  assert.equal(doc0.excluded, 0)
+  const raw = JSON.parse(fs.readFileSync(outJson, 'utf8'))
+  assert.equal(raw.schemaVersion, 2)
+  const skills = raw.groups.flatMap(g => g.skills)
+  const beta = skills.find(s => s.name === 'beta-skill')
+  assert.ok(beta, 'beta-skill 应在索引中')
+  const expectedSha = crypto.createHash('sha256').update(fs.readFileSync(beta.path, 'utf8'), 'utf8').digest('hex')
+  assert.equal(beta.sha256, expectedSha)
+  assert.equal(typeof beta.mtimeMs, 'number')
+  assert.equal(beta.size, fs.statSync(beta.path).size)
+  // 来源覆盖：即使旧 sidecar 说 acme/repo，upstreams 覆盖后应用新 commit
+  const s = buildIndex({
+    roots: [userRoot, agentsRoot], home, sidecarPath: sidecar, outJson, outMd,
+    attributionOverrides: new Map([['beta-skill', { repo: 'new/repo', ref: 'main', commit: 'deadbeefcafebabe' }]]),
+  })
+  const raw2 = JSON.parse(fs.readFileSync(outJson, 'utf8'))
+  const b2 = raw2.groups.flatMap(g => g.skills).find(x => x.name === 'beta-skill')
+  assert.equal(s.attributed >= 1, true)
+  assert.equal(b2.source.repo, 'new/repo')
+  assert.equal(b2.source.commit, 'deadbeefcafebabe')
+  // 排除项
+  const doc3 = buildIndex({
+    roots: [userRoot, agentsRoot], home, sidecarPath: sidecar, outJson, outMd,
+    excludeNames: new Set(['gamma-skill']),
+  })
+  assert.equal(doc3.excluded, 1)
+  assert.ok(!JSON.parse(fs.readFileSync(outJson, 'utf8')).groups.flatMap(g => g.skills).some(x => x.name === 'gamma-skill'))
+  rebuild()
 })
 
 const failed = results.filter(r => !r.ok)
