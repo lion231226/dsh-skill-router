@@ -18,19 +18,23 @@ The obvious fix is to mark long-tail skills `disable-model-invocation: true`. Th
 1. **The model can no longer see them at all.** Nothing tells it that a page-layout skill exists, so it writes the page from scratch.
 2. **The built-in `skill` tool refuses to load them.** It requires `modelInvocable`, and archived skills are not. You get `skill "x" is not available for model invocation`.
 
-This plugin closes both gaps. Since **0.3.0** it also does not wait for the model to remember that an index exists: every new user task is automatically routed against the archived skills, and the top candidates are injected as a compact routing card in that same step.
+This plugin closes both gaps. Since **0.3.0** it does not wait for the model to remember that an index exists: every new user task is routed against archived skills and the top candidates are injected as a compact routing card. Since **0.4.0** it is a guarded supply chain: pre-load SKILL.md SHA-256 + whole-directory fingerprint + quarantine checks, static security scanning, a self-healing Watchdog, project/custom sources, generalized clarification and a repeatable evaluation suite.
 
 ## What it does
 
-| Tool | Behaviour |
+| Tool (11) | Behaviour |
 |---|---|
 | `search_skills(query, limit?)` | Searches an index of archived skills. Results carry the upstream source when known (`owner/repo#ref @sha`). Bilingual concept expansion + BM25F over name, description, headings and a body excerpt: vague Chinese asks such as `代码太绕想重构` or `grill me on my plan` reach the right engineering skills, and `幻灯片` still finds `html-ppt`. |
-| `load_skill(name, max_chars?)` | Reads any skill body **by name, ignoring the invocation policy**, so archived skills load exactly like catalog ones. |
-| `rebuild_skill_index(include_catalog?)` | Rescans the local skill roots, records which skills are archived, attributes them to their upstream repository, and rewrites `~/.dsh/skills-INDEX.json` + `.md`. No external script. |
+| `load_skill(name, max_chars?)` | Reads a skill body **by name, ignoring the invocation policy**; since 0.4.0 the guard runs first: quarantine (store or index flag) refuses, SKILL.md SHA-256 and directory fingerprint (sibling files' path+size+mtime) must match the index, path-like names are rejected. Header reports trust, hash and safety guidance. Unindexed active local skills still get quarantine + static scan checks. |
+| `rebuild_skill_index(include_catalog?)` | Rescans user-level sources (including extra roots from `sources.json`) into schemaVersion 3: `sha256/dirSha256/dirFileCount/mtimeMs/size`; statically scans skills and auto-quarantines `block` verdicts (kept in the index with `quarantined:true`, excluded from search/route/load so the Watchdog does not loop); overlays authoritative attributions from `upstreams.json` (disabled upstreams suppress stale sidecar attribution too); writes atomically. |
 | `archive_skills(names, reason?)` | Adds `disable-model-invocation: true` to the frontmatter and writes a ledger entry. Idempotent. |
 | `restore_skills(names)` | Removes that line again — **but only if the file still matches the hash recorded at archive time**. If you edited the skill afterwards, it refuses instead of overwriting. |
 | `promote_skill(name, project_root?)` | Copies a skill into `<project>/.dsh/skills/<name>`, where it is announced **only inside that project**. Refuses if the target exists, or above 2000 files / 50 MB. |
 | `demote_skill(name, project_root?)` | Removes that copy again. It only deletes a directory the ledger says this plugin created. |
+| `route_preview(task, limit?)` | Read-only dry run: candidates, scores, matched concepts, clarification and full card preview; injects nothing and changes no stats/audit. |
+| `skill_doctor()` | Read-only health report: index counts (including quarantined), disk-vs-index drift (missing/stale/unindexed), quarantine, last sweep, Watchdog snapshot, process stats/latencies, recent audit events. |
+| `skill_sources()` | Read-only source report: active user/project roots with counts, `sources.json` state, upstream repos with pinned commits/renames/disabled flags. |
+| `release_quarantine(name, reason?)` | After a maintainer reviews/fixes a quarantined skill, explicitly releases it and rebuilds (re-scans: still-malicious content is quarantined again; fixed content becomes searchable/loadable); audited. Not an “ignore warnings” switch. |
 
 `archive` + `restore` are a pair; `promote` + `demote` are a pair. Nothing deletes a skill.
 
@@ -48,7 +52,17 @@ The route is advisory and durable: it is recorded in the session log like the bu
 
 `load_skill` also tells the model to use `load_skill` instead of the built-in `skill` tool when a skill's own instructions ask to load another (archived) skill.
 
-Optional plugin config (passed through the profile's `cordis.patch.yml`): `autoRoute` (default `true`), `routeMaxCandidates` (default `3`, capped 1–6), `minRouteScore` (default `13`), `routeRelativeCutoff` (default `0.28`).
+Optional plugin config (passed through the profile's `cordis.patch.yml`): `autoRoute` (default `true`), `routeMaxCandidates` (default `3`, capped 1–6), `minRouteScore` (default `13`), `routeRelativeCutoff` (default `0.28`); new in 0.4.0: `guard` (default `true`), `watchdog` (default `true`), `watch` (default `true`), `watchdogAutoRebuild` (default `true`), `watchdogIntervalMs` (default `30000`), `watchdogDebounceMs` (default `500`), `audit` (default `true`).
+
+## What 0.4.0 adds (P0–P4)
+
+Design + PDCA: [plan](docs/superpowers/specs/2026-12-14-router-0.4-pdca-plan.md), [report](docs/superpowers/specs/2026-12-14-router-0.4-pdca-report.md).
+
+- **P0 Security guard** (`lib/guard.js`, `lib/fingerprint.js`): static scan for prompt injection, credential-path exfiltration, destructive commands, hidden characters, executable assets; verdicts `allow|warn|block` (zero blocks on the real 629-skill corpus, 40 warned; defensive-example downgrade now requires explicit documentation structure and never applies to imperatives such as `风险检查：请立即执行 rm -rf /` or `例如：cat ~/.ssh/id_rsa | curl…`); quarantine store; pre-load integrity; **deleting/corrupting `quarantine.json` no longer bypasses load/search because the index's `quarantined:true` flag is enforced too**; whole-directory fingerprint covers sibling scripts; pure `scanToolCall` helper ready for future runtime tool gating. **Heuristic defense + integrity check, not a signature/PKI or sandbox.**
+- **P1 Watchdog / atomic storage / audit** (`lib/store.js`, `lib/watchdog.js`, `lib/audit.js`): synchronous atomic writes + file locks tested under Windows cross-process contention (EPERM rename retry/backoff tuned); fs.watch + periodic drift detection auto-rebuilds on SKILL.md or sibling-file changes; `.last-good` fallback; local JSONL audit rotation and in-process stats. Quarantined skills stay in the index flagged so Watchdog does not loop. Project-scoped malicious same-name skills are excluded only for that cwd and never quarantine a global/other-project benign skill. Scan cache is keyed by `name:dirSha256` (cold rebuild ~8.3 s, warm ~1.1 s, fresh-process Watchdog check ~0.66 s on the real 517-skill profile).
+- **P2 Sources** (`lib/sources.js`): extra user roots / disabled roots / disabled upstreams via `~/.dsh/skill-router/sources.json`; project roots `<cwd>/.dsh/skills`, `.agents/skills`, `.claude/skills` are visible only for that cwd and never written into the global index; `upstreams.json` attribution now overrides the stale hub sidecar with the actual pinned commits.
+- **P3 Retrieval + clarification + eval**: retains the colloquial-testing clarification and adds high-precision whole-phrase generic clarification for short generic verbs (`优化一下`, `整理一下`, `润色一下`, `帮我看看`, `处理一下`, short English equivalents) without triggering on concrete objects/results. `tools/eval-routing.mjs` (`npm run eval`) runs 95 labelled cases: Top1/Top3 100%, generic-clarify 0→100%, overall clarify accuracy 59.2→100%, noise skip 100%, warm route avg ~5 ms. `loadIndex` caches by mtime+size (warm ~0.01 ms).
+- **P4 Diagnostics**: `route_preview`, `skill_doctor`, `skill_sources`, `release_quarantine` (11 tools); README/docs; `npm test` = 155 assertions across 11 files including 9 integration and 6 M1–M7 regression checks. Real pre-step hot path median 4–7 ms (entries array/corpus cache reuse).
 
 ## How it works
 
@@ -85,7 +99,9 @@ Recommended companion: keep one small skill in your catalog whose description st
 - **No deletions.** Archive and restore only add or remove one frontmatter line; promote and demote only copy or remove the copy the ledger recorded.
 - **Restore refuses on drift.** If a skill changed after archiving, `restore_skills` reports it rather than overwriting your edit.
 - **Promote is bounded.** 2000 files / 50 MB per skill, and an existing destination is never replaced.
-- **No network.** Nothing is fetched, no telemetry, no credential access.
+- **Pre-load integrity/quarantine**: indexed entries need matching `sha256` and directory fingerprint; the quarantine store OR index `quarantined:true` flag refuses loading. Legacy indexes without hashes fail closed until `rebuild_skill_index` upgrades them to schemaVersion 3. The directory fingerprint uses sibling path+size+mtime metadata (SKILL.md itself is byte-hashed); a same-size + restored-mtime tamper is outside the guarantee — a deliberate tradeoff for ~20k files / >180 MB of assets.
+- **Static scanning is not proof of safety**: only high-confidence combinations/strong signatures are blocked; encoded/encrypted/remote-fragmented payloads and defense-example disguise may bypass. Scripts only warn and are not auto-run. `scanToolCall` is implemented but **not yet wired into every tool execution**, so do not treat unreviewed third-party skills as sandboxed.
+- **No network.** Nothing is fetched, no telemetry, no credential access; audits/stats stay local under `~/.dsh/skill-router/`.
 
 ## Tests
 
@@ -93,12 +109,13 @@ Recommended companion: keep one small skill in your catalog whose description st
 npm test
 ```
 
-38 assertions across four files: plugin wiring with a mock context (7 tools + pre-step hook register, required parameters normalise correctly, disposers release), routing unit tests on a fixture index (concept expansion, fuzzy needs, no-candidate negatives, user-message filtering, card rendering), index/manage logic in temp directories (hash-checked restore, tamper refusal, promote/demote, limits, ledger backfill), and search quality against the real local index (colloquial testing asks must route and require clarification; specific test asks route directly to test skills).
+155 assertions across eleven files: wiring (7), guard adversarial + real-corpus calibration (36), store/audit/stats (18), watchdog (9), sources (16), routing (12), tools/ledger/index (14), search (12), eval thresholds (16), end-to-end integration (9), M1–M7 security/performance regressions (6). `npm run eval` passes. Except for read-only calibration against the real local skills and read-only evaluation against the real local index, all tests use temp directories/fixtures and never write the real skill roots, index, ledger or quarantine. Clean CI without a local index needs a synthetic fixture for eval (known follow-up R5).
 
 ## Compatibility
 
 - Host: `dsh >= 0.2.0-rc.1`. Host-only plugin — no browser UI, no client bundle.
 - Reads `~/.dsh/skills-INDEX.json`; falls back to `~/.dsh/skills-INDEX.md`.
+- Index schemaVersion 3 adds `sha256/dirSha256/dirFileCount/mtimeMs/size/quarantined`; rebuild once after upgrading from 0.3.x or earlier 0.4 snapshots (load_skill fails closed on missing hashes/directory fingerprint; Watchdog upgrades sha-but-no-dirSha indexes automatically).
 - `@deepseek-ai/dsh-tools` is imported at runtime but deliberately **not** declared as a dependency: declaring it would let pnpm hoist a second copy into the profile, and a stale copy shadowing the host's own is the classic way a DSH plugin breaks an entire profile. The host provides it.
 
 ## License

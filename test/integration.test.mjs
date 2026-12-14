@@ -63,21 +63,23 @@ async function check(name, fn) {
 }
 
 try {
-  await check('apply 注册 10 个工具 + pre-step 钩子', () => {
-    assert.equal(registered.size, 10)
+  await check('apply 注册 11 个工具 + pre-step 钩子', () => {
+    assert.equal(registered.size, 11)
     assert.equal(typeof hooks.get('agent/pre-step'), 'function')
-    for (const n of ['route_preview', 'skill_doctor', 'skill_sources', 'rebuild_skill_index', 'load_skill', 'search_skills']) assert.ok(T(n), n)
+    for (const n of ['route_preview', 'skill_doctor', 'skill_sources', 'release_quarantine', 'rebuild_skill_index', 'load_skill', 'search_skills']) assert.ok(T(n), n)
   })
 
   await check('rebuild_skill_index：原子索引 + guard 拦截恶意技能 + 写入 sha256', async () => {
     const out = await T('rebuild_skill_index').execute({}, { agent: { session: { header: { cwd: project } } } })
     assert.match(out.text, /隔离 1 个/)
     const raw = JSON.parse(fs.readFileSync(path.join(home, '.dsh', 'skills-INDEX.json'), 'utf8'))
-    assert.equal(raw.schemaVersion, 2)
+    assert.equal(raw.schemaVersion, 3)
     const skills = raw.groups.flatMap(g => g.skills)
     const good = skills.find(s => s.name === 'good-alpha')
     assert.ok(good, 'good-alpha 应入索引')
     assert.equal(good.sha256, crypto.createHash('sha256').update(fs.readFileSync(goodFile)).digest('hex'))
+    assert.match(good.dirSha256, /^[0-9a-f]{64}$/)
+    assert.ok(good.dirFileCount >= 1)
     const bad = skills.find(s => s.name === 'bad-beta')
     assert.ok(bad, '为保持索引与磁盘一致（watchdog 不漂移），隔离技能保留在索引但带 quarantined 标记')
     assert.equal(bad.quarantined, true)
@@ -164,10 +166,26 @@ try {
     assert.match(auditText, /"event":"load_blocked"/)
   })
 
-  await check('dispose 释放 10 个工具和 pre-step 钩子', () => {
+  await check('release_quarantine：修复内容后显式释放并重建，隔离标记清除可加载；错误释放被拒绝', async () => {
+    // 先覆盖为良性内容，再走显式释放工具：release_quarantine 会审计并重建索引，重新扫描通过后解除隔离。
+    fs.writeFileSync(path.join(userRoot, 'bad-beta', 'SKILL.md'), '---\nname: bad-beta\ndescription: benign helper after review\ndisable-model-invocation: true\n---\n\n# Benign\n\nSummarize the docs.\n', 'utf8')
+    const released = await T('release_quarantine').execute({ name: 'bad-beta', reason: 'integration review: content fixed' }, { agent: { session: { header: { cwd: other } } } })
+    assert.match(released.text, /已释放隔离并重建索引/)
+    const loaded = await T('load_skill').execute({ name: 'bad-beta' }, { agent: { session: { header: { cwd: other } } } })
+    assert.equal(loaded.found, true, loaded.text)
+    assert.match(loaded.text, /Benign/)
+    const again = await T('release_quarantine').execute({ name: 'bad-beta' } , { agent: { session: { header: { cwd: other } } } })
+    assert.match(again.text, /释放失败/)
+    const doc = await T('skill_doctor').execute({}, { agent: { session: { header: { cwd: other } } } })
+    assert.match(doc.text, /隔离区 0 项/)
+    assert.match(doc.text, /其中隔离标记 0 条/)
+    assert.match(doc.text, /content fixed|quarantine_release/)
+  })
+
+  await check('dispose 释放 11 个工具和 pre-step 钩子', () => {
     dispose()
     disposeRan = true
-    assert.equal(disposed.length, 11)
+    assert.equal(disposed.length, 12)
     assert.ok(disposed.includes('hook:agent/pre-step'))
   })
 } finally {

@@ -169,12 +169,13 @@ check('0.4.0 rebuild 写入 sha256/mtimeMs/size，排除项被过滤，归因覆
   const doc0 = rebuild()
   assert.equal(doc0.excluded, 0)
   const raw = JSON.parse(fs.readFileSync(outJson, 'utf8'))
-  assert.equal(raw.schemaVersion, 2)
+  assert.equal(raw.schemaVersion, 3)
   const skills = raw.groups.flatMap(g => g.skills)
   const beta = skills.find(s => s.name === 'beta-skill')
   assert.ok(beta, 'beta-skill 应在索引中')
   const expectedSha = crypto.createHash('sha256').update(fs.readFileSync(beta.path, 'utf8'), 'utf8').digest('hex')
   assert.equal(beta.sha256, expectedSha)
+  assert.match(beta.dirSha256, /^[0-9a-f]{64}$/)
   assert.equal(typeof beta.mtimeMs, 'number')
   assert.equal(beta.size, fs.statSync(beta.path).size)
   // 来源覆盖：即使旧 sidecar 说 acme/repo，upstreams 覆盖后应用新 commit
@@ -187,6 +188,14 @@ check('0.4.0 rebuild 写入 sha256/mtimeMs/size，排除项被过滤，归因覆
   assert.equal(s.attributed >= 1, true)
   assert.equal(b2.source.repo, 'new/repo')
   assert.equal(b2.source.commit, 'deadbeefcafebabe')
+  // 禁用上游：overrides 被抑制后，旧 sidecar 的残留归因也不能回退生效（评审 R1）
+  buildIndex({
+    roots: [userRoot, agentsRoot], home, sidecarPath: sidecar, outJson, outMd,
+    attributionOverrides: new Map([['beta-skill', { repo: 'new/repo', ref: 'main', commit: 'deadbeefcafebabe' }]]),
+    suppressAttribution: ['BETA-SKILL'],
+  })
+  const bSuppressed = JSON.parse(fs.readFileSync(outJson, 'utf8')).groups.flatMap(g => g.skills).find(x => x.name === 'beta-skill')
+  assert.equal(bSuppressed.source, undefined, '被禁用上游的技能不应保留旧 sidecar 归因')
   // 排除项
   const doc3 = buildIndex({
     roots: [userRoot, agentsRoot], home, sidecarPath: sidecar, outJson, outMd,

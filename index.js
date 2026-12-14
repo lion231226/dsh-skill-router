@@ -19,8 +19,8 @@ import { extractUserTask, routeTask, renderRoutingCard, clarificationFor } from 
 import { withFileLock, readJsonSafe, atomicWriteJson } from './lib/store.js'
 import { createWatchdog } from './lib/watchdog.js'
 import { appendAudit, readAudit, createStats } from './lib/audit.js'
-import { resolveUserRoots, resolveProjectRoots, loadUpstreamAttribution, listSources } from './lib/sources.js'
-import { scanSkillDir, loadQuarantine, quarantineSkill, verifySkillIntegrity, trustLevel } from './lib/guard.js'
+import { resolveUserRoots, resolveProjectRoots, loadUpstreamAttribution, loadDisabledUpstreamNames, listSources } from './lib/sources.js'
+import { scanSkillDir, loadQuarantine, quarantineSkill, releaseSkill, verifySkillIntegrity, trustLevel } from './lib/guard.js'
 
 const MAX_TEXT = 60000
 
@@ -95,6 +95,8 @@ export function apply(ctx, config = {}) {
   const watchdogEnabled = config?.watchdog !== false
   const stats = createStats()
   const scanCache = new Map()
+  const derivedEntriesCache = new WeakMap()
+  const projectEntriesCache = new Map()
   try {
     const cached = readJsonSafe(scanCachePath, null)
     if (cached?.version === VERSION && cached.items && typeof cached.items === 'object') {
@@ -129,6 +131,8 @@ export function apply(ctx, config = {}) {
       atomicWriteJson(scanCachePath, { version: VERSION, updatedAt: new Date().toISOString(), items })
     } catch (error) { ctx.logger?.warn?.(`[dsh-skill-router] 扫描缓存保存失败（不影响本次结果）：${String(error)}`) }
   }
+  // 目录指纹优先（覆盖 SKILL.md 之外的脚本/资源；评审 M3）；旧格式退回 SKILL.md 哈希。
+  const scanKeyFor = (s) => `${s.name}:${s.dirSha256 ?? s.sha256 ?? ''}`
 
   /**
    * 当前工作区可见的技能条目：全局索引 + 当前 cwd 的项目级技能（动态、不写入全局索引）。
@@ -137,49 +141,92 @@ export function apply(ctx, config = {}) {
   function entriesFor(cwd = process.cwd(), opts = {}) {
     const base = readIndex().entries
     const projectRoots = projectRootsFor(cwd)
+    const includeQuarantined = opts.includeQuarantined === true
+    // 性能快路径（评审 M7）：无项目级根时直接复用索引 entries 数组引用，让 search.js 的
+    // WeakMap BM25 语料缓存跨轮命中；只有确实存在隔离条目需要过滤时才创建缓存后的派生数组。
+    if (projectRoots.length === 0) {
+      const q = quarantinedSet()
+      let anyFiltered = false
+      for (const e of base) {
+        if (e.quarantined === true || q.has(String(e.name).toLowerCase())) { anyFiltered = true; break }
+      }
+      if (!anyFiltered) return base
+      if (includeQuarantined && q.size === 0) return base
+      const sig = [...q].sort().join('\u0000')
+      const cacheMode = includeQuarantined ? 'all' : 'visible'
+      const cached = derivedEntriesCache.get(base)
+      if (cached && cached.mode === cacheMode && cached.sig === sig) return cached.arr
+      const arr = includeQuarantined ? base : base.filter(e => !(e.quarantined === true || q.has(String(e.name).toLowerCase())))
+      derivedEntriesCache.set(base, { mode: cacheMode, sig, arr })
+      return arr
+    }
+    const projectSig = projectRoots.map(root => {
+      let s = ''
+      try {
+        const st = fs.statSync(root.dir)
+        s += `${root.dir}:${st.mtimeMs}`
+        for (const e of fs.readdirSync(root.dir, { withFileTypes: true })) {
+          if (!e.isDirectory()) continue
+          const dir = path.join(root.dir, e.name)
+          try {
+            const ds = fs.statSync(dir); const sf = path.join(dir, 'SKILL.md'); const ss = fs.statSync(sf)
+            s += `|${e.name}:${ds.mtimeMs}:${ss.mtimeMs}:${ss.size}`
+          } catch { /* 忽略无 SKILL.md 的目录 */ }
+        }
+      } catch { s += ':missing' }
+      return s
+    }).join('||')
+    const qForCache = quarantinedSet()
+    const qSig = [...qForCache].sort().join('\u0000')
+    const projectCacheKey = `${cwd}|${includeQuarantined ? 'all' : 'visible'}`
+    const cachedProject = projectEntriesCache.get(projectCacheKey)
+    if (cachedProject && cachedProject.base === base && cachedProject.qSig === qSig && cachedProject.projectSig === projectSig && Date.now() - cachedProject.at < 2500) {
+      return cachedProject.arr
+    }
     const extra = projectRoots.length ? scanSkills(projectRoots).filter(s => !s.invalid) : []
     const quarantined = quarantinedSet()
     const byName = new Map()
-    for (const e of base) byName.set(String(e.name).toLowerCase(), e)
+    for (const e of base) {
+      if (e.quarantined === true) quarantined.add(String(e.name).toLowerCase())
+      byName.set(String(e.name).toLowerCase(), e)
+    }
     for (const s of extra) {
       if (guardEnabled) {
-        const key = `${s.name}:${s.sha256}`
+        const key = scanKeyFor(s)
         let scan = scanCache.get(key)
         if (!scan) {
           try { scan = scanSkillDir(path.dirname(s.file), s.name); scanCache.set(key, scan) } catch { scan = null }
         }
         if (scan?.verdict === 'block') {
-          try {
-            quarantineSkill(s.name, {
-              reason: `项目技能静态扫描判定 block（${scan.findings?.[0]?.id ?? 'risk'}）`,
-              verdict: scan.verdict, riskScore: scan.riskScore, findings: scan.findings, sha256: s.sha256, path: s.file,
-            }, quarantinePath)
-          } catch { /* 隔离失败不应阻断检索；仍从结果中排除 */ }
-          audit({ event: 'guard_block', name: s.name, scope: 'project', riskScore: scan.riskScore, rules: (scan.findings ?? []).slice(0, 6).map(f => f.id) })
-          quarantined.add(String(s.name).toLowerCase())
+          // 项目级恶意技能只在本项目 cwd 的可见集合里排除，不写入按名字唯一的全局隔离区：
+          // 否则项目 A 的 shared-helper 会把全局/其它项目的同名良性技能一起封掉（评审 M5）。
+          audit({ event: 'guard_block', name: s.name, scope: 'project', riskScore: scan.riskScore, rules: (scan.findings ?? []).slice(0, 6).map(f => f.id), blockedPath: s.file })
           continue
         }
       }
       byName.set(String(s.name).toLowerCase(), {
         name: s.name, desc: s.desc, path: s.file, family: s.family, archived: s.archived,
         source: null, headings: s.headings ?? [], excerpt: s.excerpt ?? '', sha256: s.sha256 ?? null,
+        dirSha256: s.dirSha256 ?? null, dirFileCount: s.dirFileCount ?? null,
         trust: null, scope: 'project', root: s.root,
       })
     }
     const out = [...byName.values()]
-    return opts.includeQuarantined ? out : out.filter(e => !quarantined.has(String(e.name).toLowerCase()))
+    const arr = includeQuarantined ? out : out.filter(e => !quarantined.has(String(e.name).toLowerCase()))
+    projectEntriesCache.set(projectCacheKey, { base, qSig, projectSig, at: Date.now(), arr })
+    return arr
   }
 
   /** 全量静态扫描（带内容哈希缓存）：block 项自动隔离；warn 仅记录分布。 */
   function runGuardSweep(roots, onlyArchived, reason) {
     const at = new Date().toISOString()
     if (!guardEnabled) return { scanned: 0, blocked: 0, warn: 0, allow: 0, findingsByRule: {}, at, reason, skipped: true }
-    const summary = { scanned: 0, blocked: 0, warn: 0, allow: 0, findingsByRule: {}, at, reason }
+    const summary = { scanned: 0, blocked: 0, blockedNames: [], warn: 0, allow: 0, findingsByRule: {}, at, reason }
     for (const s of scanSkills(roots)) {
       if (s.invalid) continue
       if (onlyArchived && !s.archived) continue
       summary.scanned++
-      const key = `${s.name}:${s.sha256}`
+      const key = scanKeyFor(s)
       let scan = scanCache.get(key)
       if (!scan) {
         try { scan = scanSkillDir(path.dirname(s.file), s.name); scanCache.set(key, scan) } catch { scan = null }
@@ -191,6 +238,7 @@ export function apply(ctx, config = {}) {
       }
       if (scan.verdict === 'block') {
         summary.blocked++
+        summary.blockedNames.push(s.name)
         try {
           quarantineSkill(s.name, {
             reason: `静态扫描判定 block（${scan.findings?.[0]?.id ?? 'risk'}，risk ${scan.riskScore}）`,
@@ -212,11 +260,12 @@ export function apply(ctx, config = {}) {
       const started = Date.now()
       const roots = userRoots()
       const sweep = runGuardSweep(roots, onlyArchived, reason)
-      const excluded = [...quarantinedSet()]
+      const excluded = [...new Set([...quarantinedSet(), ...(sweep.blockedNames ?? []).map(n => String(n).toLowerCase())])]
       const attributionOverrides = loadUpstreamAttribution({ home, path: upstreamsPath })
+      const suppressAttribution = loadDisabledUpstreamNames({ home, path: upstreamsPath })
       const result = buildIndex({
         roots, home, outJson: indexPath, outMd: mdPath, onlyArchived,
-        quarantinedNames: new Set(excluded), attributionOverrides,
+        quarantinedNames: new Set(excluded), attributionOverrides, suppressAttribution,
       })
       clearIndexCache()
       const out = { ...result, guard: sweep, quarantined: excluded.length, durationMs: Date.now() - started }
@@ -282,6 +331,11 @@ export function apply(ctx, config = {}) {
             text: `⛔ 安全守卫拒绝加载「${name}」：该技能在隔离区。\n原因：${qHit.reason ?? '静态扫描判定高风险'}\n风险分：${qHit.riskScore ?? '?'}；发现：${(qHit.findings ?? []).slice(0, 4).map(f => f.id ?? f.rule ?? f.message).join('、') || '—'}\n隔离记录在 ~/.dsh/skill-router/quarantine.json；必须由维护者审查/修复内容并显式释放隔离后再重建索引，不要直接继续执行该技能。`,
           }
         }
+        if (entry?.quarantined === true) {
+          stats.record('load', { ok: false, reason: 'quarantined_index' })
+          audit({ event: 'load_blocked', name, code: 'quarantined_index' })
+          return { found: false, text: `⛔ 安全守卫拒绝加载「${name}」：索引将该技能标记为隔离（quarantined:true）。请先重建索引/审查隔离记录，再决定是否允许加载。` }
+        }
       }
       const res = loadSkillBody(String(args?.name ?? ''), {
         entries: entriesAll,
@@ -344,19 +398,19 @@ export function apply(ctx, config = {}) {
   disposers.push(ctx.tools.register(defineTool({
     name: 'rebuild_skill_index',
     description:
-      '重建 ~/.dsh/skills-INDEX.json 与 .md：扫描本地技能根（~/.dsh/skills、~/.agents/skills），解析 frontmatter，把已归档（disable-model-invocation）技能分类收录，并从 dsh-skill-hub 的残留 sidecar 归因 repo/commit。装了/删了/改了技能之后调用一次即可，不需要外部脚本。',
+      '重建 ~/.dsh/skills-INDEX.json 与 .md：扫描生效的用户级来源根（默认 ~/.dsh/skills、~/.agents/skills，可加 sources.json 的 extraRoots），解析 frontmatter，把已归档（disable-model-invocation）技能分类收录并写入 SKILL.md sha256 与目录指纹（schemaVersion 3）；先做静态安全扫描，block 项自动隔离并在索引带 quarantined:true（不参与检索/路由/加载）；再用 ~/.dsh/skill-router/upstreams.json 的锁定 commit 覆盖旧 sidecar 归因（禁用的上游同时抑制旧归因）。装了/删了/改了技能之后调用一次即可。',
     parameters: {
       include_catalog: { type: 'boolean', description: '为 true 时把「仍在模型目录里的技能」也收进索引；默认 false（只收长尾）。' },
     },
     output: OUTPUT_TEXT,
     async execute(args) {
-      const stats = rebuildIndexInternal({ onlyArchived: args?.include_catalog !== true, reason: 'tool' })
+      const onlyArchived = args?.include_catalog !== true
+      const stats = rebuildIndexInternal({ onlyArchived, reason: 'tool' })
       const lines = [
         `索引已重建：${stats.outJson}`,
-        `扫描 ${stats.total} 个技能文件，收录 ${stats.indexed} 条（已归档），无效 ${stats.invalid} 个`,
+        `扫描 ${stats.total} 个技能文件，收录 ${stats.indexed} 条（${onlyArchived ? '已归档' : '含未归档目录技能'}），无效 ${stats.invalid} 个`,
         `安全守卫：扫描 ${stats.guard.scanned} 个，隔离 ${stats.guard.blocked} 个（block），警告 ${stats.guard.warn} 个；当前隔离区共 ${stats.quarantined} 项`,
         `来源：roots ${userRoots().length} 个（配置 sources.json）、upstreams 归因 ${stats.attributed} 条；耗时 ${stats.durationMs}ms`,
-        `来源归因：${stats.attributed} 条可追溯到上游仓库`,
         '',
         '按族：',
         ...stats.byFamily.map(f => `- ${f.title}: ${f.n}`),
@@ -489,8 +543,9 @@ export function apply(ctx, config = {}) {
       '只读健康诊断：检查技能索引与磁盘是否漂移（缺失/过期/未收录）、安全隔离区条目与上次扫描摘要、Watchdog 运行快照、本进程路由/加载/重建统计、最近审计事件。修改技能后若怀疑搜索不到或加载被拒，先跑本工具；需要修复索引时再调用 rebuild_skill_index。',
     parameters: {},
     output: OUTPUT_TEXT,
-    async execute() {
+    async execute(_args, exec) {
       const started = Date.now()
+      const cwd = cwdOf(exec)
       const idx = readIndex()
       const disk = scanSkills(userRoots()).filter(s => !s.invalid)
       const diskByPath = new Map(disk.map(s => [path.resolve(s.file).toLowerCase(), s]))
@@ -506,7 +561,9 @@ export function apply(ctx, config = {}) {
       }
       const indexedNames = new Set(idx.entries.map(e => e.name))
       const unindexedArchived = disk.filter(s => s.archived && !indexedNames.has(s.name) && !qNames.has(String(s.name).toLowerCase())).map(s => s.name)
+      const unhashed = idx.entries.filter(e => !e.sha256).length
       const qItems = Object.values(loadQuarantine(quarantinePath).items ?? {})
+      const flagged = idx.entries.filter(e => e.quarantined === true).length
       const wd = watchdog?.snapshot?.() ?? null
       const st = stats.snapshot()
       let auditTail = []
@@ -514,10 +571,11 @@ export function apply(ctx, config = {}) {
       const lines = [
         `dsh-skill-router ${VERSION} 健康诊断（${new Date().toISOString()}）`,
         `home: ${home}`,
-        `索引: ${idx.entries.length} 条（其中隔离 ${idx.entries.filter(e => e.quarantined === true).length} 条，不参与检索/路由）· 文件 ${idx.source ?? '(无)'} · 更新时间 ${idx.mtime ? new Date(idx.mtime).toISOString() : '未知'}`,
-        `磁盘: ${disk.length} 个有效技能（归档 ${disk.filter(s => s.archived).length} 个）；配置用户根 ${userRoots().filter(r => r.exists !== false).length} 个；项目根（当前 cwd）${projectRootsFor(process.cwd()).length} 个`,
+        `索引: ${idx.entries.length} 条（其中隔离标记 ${flagged} 条，不参与检索/路由）· 文件 ${idx.source ?? '(无)'} · 更新时间 ${idx.mtime ? new Date(idx.mtime).toISOString() : '未知'}`,
+        `磁盘: ${disk.length} 个有效技能（归档 ${disk.filter(s => s.archived).length} 个）；配置用户根 ${userRoots().filter(r => r.exists !== false).length} 个；项目根（当前 cwd）${projectRootsFor(cwd).length} 个`,
         `漂移: 索引中但磁盘缺失 ${missing.length} 条${missing.length ? `（${missing.slice(0, 6).join('、')}…）` : ''}；内容哈希过期 ${stale.length} 条${stale.length ? `（${stale.slice(0, 6).join('、')}…）` : ''}；磁盘已归档但索引漏收 ${unindexedArchived.length} 条${unindexedArchived.length ? `（${unindexedArchived.slice(0, 6).join('、')}…）` : ''}`,
-        `安全守卫: ${guardEnabled ? '启用' : '关闭'}；隔离区 ${qItems.length} 项${qItems.length ? `（${qItems.slice(0, 5).map(it => `${it.name} risk=${it.riskScore ?? '?'}`).join('；')}）` : ''}`,
+        ...(unhashed ? [`旧索引: ${unhashed} 条缺少 sha256，load_skill 会 fail-closed 拒绝；请调用 rebuild_skill_index 升级到 schemaVersion 2。`] : []),
+        `安全守卫: ${guardEnabled ? '启用' : '关闭'}；隔离区 ${qItems.length} 项${qItems.length ? `（${qItems.slice(0, 5).map(it => `${it.name} risk=${it.riskScore ?? '?'}`).join('；')}）` : ''}${flagged !== qItems.length ? ` ⚠ 与索引隔离标记 ${flagged} 条不一致：请用 release_quarantine / rebuild_skill_index 收敛（load_skill 仍按 fail-closed 处理标记项）` : ''}`,
         `上次扫描: ${lastSweep ? `${lastSweep.at} · scanned=${lastSweep.scanned} allow=${lastSweep.allow} warn=${lastSweep.warn} block=${lastSweep.blocked}${Object.keys(lastSweep.findingsByRule ?? {}).length ? ' · 规则 ' + Object.entries(lastSweep.findingsByRule).slice(0, 6).map(([k, v]) => `${k}×${v}`).join(', ') : ''}` : '本进程尚未执行全量扫描（rebuild_skill_index 时执行）'}`,
         `Watchdog: ${wd ? `${wd.running ? '运行中' : '未运行'} · interval=${wd.intervalMs}ms · debounce=${wd.debounceMs}ms · watchers=${wd.watcherCount} · checks=${wd.checkCount} drift=${wd.driftCount} rebuilds=${wd.rebuildCount} failures=${wd.rebuildFailures}${wd.degraded ? ' · DEGRADED' : ''}${wd.lastError ? ` · lastError=${wd.lastError}` : ''}${wd.lastGoodAvailable ? ' · last-good 可用' : ''}` : '未启用或未初始化'}`,
         `运行统计: turns=${st.byKind?.route ?? 0} · rebuilds=${st.byKind?.rebuild ?? 0} · loads=${st.byKind?.load ?? 0} · errors=${st.errors} · lastRoute=${st.last?.route?.at ?? '—'}`,
@@ -555,6 +613,34 @@ export function apply(ctx, config = {}) {
         info.disabledRoots?.length ? `已禁用根: ${info.disabledRoots.join('、')}` : '',
       ].filter(Boolean)
       return { text: lines.join('\n') }
+    },
+  })))
+
+  // ── 11. 隔离释放（维护者审查/修复内容后显式释放，并重建索引）──────────────────
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'release_quarantine',
+    description:
+      '维护者审查并修复被隔离技能的内容后，显式释放其隔离状态并立即重建索引（含重新静态扫描）：若内容仍有高危风险会被再次隔离；若已修复则恢复可检索/可加载。每次释放写入本地审计。不要把本工具当作忽略安全告警的开关。',
+    parameters: {
+      name: { type: 'string', required: true, description: '被隔离的技能名。' },
+      reason: { type: 'string', description: '释放原因（已审查/已修复什么）。' },
+    },
+    output: OUTPUT_TEXT,
+    async execute(args) {
+      const name = String(args?.name ?? '').trim()
+      const reason = String(args?.reason ?? 'manual release after review')
+      const res = releaseSkill(name, { reason }, quarantinePath)
+      if (!res.ok) return { text: `释放失败：技能「${name}」当前不在隔离区（${res.reason ?? 'not quarantined'}）。` }
+      audit({ event: 'quarantine_release', name: res.name ?? name, reason })
+      let rebuilt
+      try { rebuilt = rebuildIndexInternal({ onlyArchived: true, reason: 'release_quarantine' }) }
+      catch (error) { return { text: `已释放隔离「${name}」，但重建索引失败：${String(error)}\n请先修复/检查内容后调用 rebuild_skill_index；若仍被扫描判定 block，会重新进入隔离区。` } }
+      const still = Boolean(loadQuarantine(quarantinePath).items?.[String(name).toLowerCase()])
+      return {
+        text: still
+          ? `已释放并重建，但技能「${name}」仍被静态扫描判定 block，已重新隔离（索引 ${rebuilt.indexed} 条）。请修复高危内容后再试。`
+          : `已释放隔离并重建索引「${name}」；当前索引 ${rebuilt.indexed} 条，隔离 ${rebuilt.quarantined} 项。请确认你已审查该技能内容。`,
+      }
     },
   })))
 

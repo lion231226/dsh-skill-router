@@ -19,7 +19,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node test/wiring.test.mjs && node test/guard.test.mjs && node test/store.test.mjs && node test/watchdog.test.mjs && node test/sources.test.mjs && node test/routing.test.mjs && node test/tools.test.mjs && node test/search.test.mjs && node test/eval.test.mjs && node test/integration.test.mjs",
+    "test": "node test/wiring.test.mjs && node test/guard.test.mjs && node test/store.test.mjs && node test/watchdog.test.mjs && node test/sources.test.mjs && node test/routing.test.mjs && node test/tools.test.mjs && node test/search.test.mjs && node test/eval.test.mjs && node test/integration.test.mjs && node test/security-regressions.test.mjs",
     "eval": "node tools/eval-routing.mjs"
   },
   "keywords": [
