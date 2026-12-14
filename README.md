@@ -91,7 +91,7 @@ Recommended companion: keep one small skill in your catalog whose description st
 npm test
 ```
 
-36 assertions across four files: plugin wiring with a mock context (7 tools + pre-step hook register, required parameters normalise correctly, disposers release), routing unit tests on a fixture index (concept expansion, fuzzy needs, no-candidate negatives, user-message filtering, card rendering), index/manage logic in temp directories (hash-checked restore, tamper refusal, promote/demote, limits, ledger backfill), and search quality against the real local index.
+38 assertions across four files: plugin wiring with a mock context (7 tools + pre-step hook register, required parameters normalise correctly, disposers release), routing unit tests on a fixture index (concept expansion, fuzzy needs, no-candidate negatives, user-message filtering, card rendering), index/manage logic in temp directories (hash-checked restore, tamper refusal, promote/demote, limits, ledger backfill), and search quality against the real local index.
 
 ## Compatibility
 
